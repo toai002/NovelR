@@ -50,8 +50,6 @@ import androidx.compose.ui.unit.dp
 import com.novelr.reader.util.TextSplitter
 import kotlin.math.roundToInt
 
-private const val MAX_EDITOR_PREVIEW_CHARS = 35_000
-
 private val SAMPLE_VIETNAMESE_TEXT = """
     Buổi sáng hôm ấy, mặt trời vừa ló rạng qua ngọn đồi phía xa, chiếu những tia nắng vàng óng ả xuống thung lũng.
     Một cơn gió nhẹ thổi qua rặng thông già, làm xào xạc những cành lá biếc.
@@ -75,14 +73,6 @@ fun PasteScreen(
     val clipboardManager = LocalClipboardManager.current
     val wordCount = remember(rawText) { TextSplitter.countWords(rawText) }
     val estListenMinutes = remember(wordCount) { (wordCount / 150f).roundToInt().coerceAtLeast(1) }
-    val isLargeFile = rawText.length > MAX_EDITOR_PREVIEW_CHARS
-    val displayPreviewText = remember(rawText) {
-        if (isLargeFile) {
-            rawText.take(MAX_EDITOR_PREVIEW_CHARS) + "\n\n... [File dài ${rawText.length} ký tự — Toàn bộ nội dung đã nạp sẵn sàng để đọc]"
-        } else {
-            rawText
-        }
-    }
 
     val txtFilePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -280,13 +270,10 @@ fun PasteScreen(
 
             Box(modifier = Modifier.weight(1f)) {
                 OutlinedTextField(
-                    value = displayPreviewText,
+                    value = rawText,
                     onValueChange = { newValue ->
-                        if (!isLargeFile) {
-                            onTextChanged(newValue)
-                        }
+                        onTextChanged(newValue)
                     },
-                    readOnly = isLargeFile,
                     modifier = Modifier.fillMaxSize(),
                     placeholder = {
                         Text("Nhấn 'Mở File .TXT' để chọn file truyện từ điện thoại, hoặc dán văn bản tiếng Việt tại đây...")

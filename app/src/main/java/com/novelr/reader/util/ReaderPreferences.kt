@@ -5,6 +5,7 @@ import com.novelr.reader.model.ReadingTheme
 import com.novelr.reader.model.TtsEngineType
 import com.novelr.reader.model.TtsSettings
 import com.novelr.reader.service.edgetts.EdgeTtsConstants
+import java.io.File
 
 object ReaderPreferences {
     private const val PREF_NAME = "novelr_reader_prefs"
@@ -29,8 +30,7 @@ object ReaderPreferences {
     private const val KEY_LAST_BOOK_TITLE = "last_book_title"
     private const val KEY_LAST_TEXT = "last_raw_text"
     private const val KEY_LAST_INDEX = "last_sentence_index"
-
-    private const val MAX_SAVED_TEXT_CHARS = 300_000
+    private const val LAST_SESSION_TEXT_FILE = "last_session_full_text.txt"
 
     fun loadSettings(context: Context): TtsSettings {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -123,15 +123,14 @@ object ReaderPreferences {
     }
 
     fun saveReadingSession(context: Context, title: String, rawText: String, currentIndex: Int) {
-        val cappedText = if (rawText.length > MAX_SAVED_TEXT_CHARS) {
-            rawText.take(MAX_SAVED_TEXT_CHARS)
-        } else {
-            rawText
+        try {
+            File(context.filesDir, LAST_SESSION_TEXT_FILE).writeText(rawText, Charsets.UTF_8)
+        } catch (_: Exception) {
         }
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_LAST_BOOK_TITLE, title)
-            .putString(KEY_LAST_TEXT, cappedText)
+            .remove(KEY_LAST_TEXT)
             .putInt(KEY_LAST_INDEX, currentIndex.coerceAtLeast(0))
             .apply()
     }
@@ -145,7 +144,15 @@ object ReaderPreferences {
 
     fun loadLastSession(context: Context): Triple<String, String, Int>? {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val text = prefs.getString(KEY_LAST_TEXT, null) ?: return null
+        val sessionFile = File(context.filesDir, LAST_SESSION_TEXT_FILE)
+        val fileText = try {
+            if (sessionFile.exists()) sessionFile.readText(Charsets.UTF_8) else null
+        } catch (_: Exception) {
+            null
+        }
+        val text = fileText?.takeIf { it.isNotBlank() }
+            ?: prefs.getString(KEY_LAST_TEXT, null)
+            ?: return null
         if (text.isBlank()) return null
         val title = prefs.getString(KEY_LAST_BOOK_TITLE, "") ?: ""
         val idx = prefs.getInt(KEY_LAST_INDEX, 0).coerceAtLeast(0)
