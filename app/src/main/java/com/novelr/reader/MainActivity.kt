@@ -177,6 +177,7 @@ class MainActivity : ComponentActivity() {
                                 onVieNeuVoiceSelected = viewModel::selectVieNeuVoice,
                                 onPiperVoiceSelected = viewModel::selectPiperVoice,
                                 onEdgeVoiceSelected = viewModel::selectEdgeVoice,
+                                onGoogleVoiceSelected = viewModel::selectGoogleVoice,
                                 onLookaheadBufferSizeChange = viewModel::updateLookaheadBuffer,
                                 onDownloadVieNeuModel = viewModel::downloadVieNeuModel,
                                 onDownloadPiperModel = viewModel::downloadPiperModel

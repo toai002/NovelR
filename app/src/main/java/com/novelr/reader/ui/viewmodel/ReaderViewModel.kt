@@ -495,6 +495,11 @@ class ReaderViewModel : ViewModel() {
         ttsManager?.updateSettings(newSettings)
     }
 
+    fun selectGoogleVoice(voiceId: String) {
+        val newSettings = _uiState.value.settings.copy(selectedGoogleVoice = voiceId)
+        ttsManager?.updateSettings(newSettings)
+    }
+
     fun updateLookaheadBuffer(bufferSize: Int) {
         val newSettings = _uiState.value.settings.copy(lookaheadBufferSize = bufferSize)
         ttsManager?.updateSettings(newSettings)

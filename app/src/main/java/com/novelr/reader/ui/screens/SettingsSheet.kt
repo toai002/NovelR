@@ -66,6 +66,7 @@ import com.novelr.reader.model.TtsEngineType
 import com.novelr.reader.model.TtsSettings
 import com.novelr.reader.model.VieNeuModelStatus
 import com.novelr.reader.service.edgetts.EdgeTtsConstants
+import com.novelr.reader.service.googletts.GoogleTtsConstants
 import com.novelr.reader.service.piper.PiperConstants
 import com.novelr.reader.service.piper.PiperModelFamily
 import com.novelr.reader.service.vieneu.VieNeuConstants
@@ -99,6 +100,7 @@ fun SettingsSheet(
     onVieNeuVoiceSelected: (String) -> Unit,
     onPiperVoiceSelected: (String) -> Unit,
     onEdgeVoiceSelected: (String) -> Unit,
+    onGoogleVoiceSelected: (String) -> Unit = {},
     onLookaheadBufferSizeChange: (Int) -> Unit,
     onDownloadVieNeuModel: () -> Unit,
     onDownloadPiperModel: () -> Unit,
@@ -172,49 +174,58 @@ fun SettingsSheet(
                 }
             }
 
-            // 2. CHỌN CÔNG NGHỆ GIỌNG ĐỌC (4 BỘ MÁY ĐỘC LẬP) & BỘ LỌC CHỐNG CHÓI DSP
+            // 2. CHỌN CÔNG NGHỆ GIỌNG ĐỌC (5 BỘ MÁY ĐỘC LẬP) & BỘ LỌC CHỐNG CHÓI DSP
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Công nghệ tổng hợp giọng nói (4 bộ máy)",
+                    text = "Công nghệ tổng hợp giọng nói (5 bộ máy)",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
 
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     SegmentedButton(
-                        selected = settings.engineType == TtsEngineType.EDGE_ONLINE,
-                        onClick = { onEngineTypeSelected(TtsEngineType.EDGE_ONLINE) },
-                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 4),
+                        selected = settings.engineType == TtsEngineType.GOOGLE_ONLINE,
+                        onClick = { onEngineTypeSelected(TtsEngineType.GOOGLE_ONLINE) },
+                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 5),
                         icon = {}
                     ) {
-                        Text("Edge TTS", fontSize = 11.sp, maxLines = 1)
+                        Text("Google", fontSize = 10.sp, maxLines = 1)
+                    }
+
+                    SegmentedButton(
+                        selected = settings.engineType == TtsEngineType.EDGE_ONLINE,
+                        onClick = { onEngineTypeSelected(TtsEngineType.EDGE_ONLINE) },
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 5),
+                        icon = {}
+                    ) {
+                        Text("Edge", fontSize = 10.sp, maxLines = 1)
                     }
 
                     SegmentedButton(
                         selected = settings.engineType == TtsEngineType.PIPER_ON_DEVICE,
                         onClick = { onEngineTypeSelected(TtsEngineType.PIPER_ON_DEVICE) },
-                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 4),
+                        shape = SegmentedButtonDefaults.itemShape(index = 2, count = 5),
                         icon = {}
                     ) {
-                        Text("Piper (73)", fontSize = 11.sp, maxLines = 1)
+                        Text("Piper", fontSize = 10.sp, maxLines = 1)
                     }
 
                     SegmentedButton(
                         selected = settings.engineType == TtsEngineType.VIENEU_ON_DEVICE,
                         onClick = { onEngineTypeSelected(TtsEngineType.VIENEU_ON_DEVICE) },
-                        shape = SegmentedButtonDefaults.itemShape(index = 2, count = 4),
+                        shape = SegmentedButtonDefaults.itemShape(index = 3, count = 5),
                         icon = {}
                     ) {
-                        Text("VieNeu AI", fontSize = 11.sp, maxLines = 1)
+                        Text("VieNeu", fontSize = 10.sp, maxLines = 1)
                     }
 
                     SegmentedButton(
                         selected = settings.engineType == TtsEngineType.NATIVE_SYSTEM,
                         onClick = { onEngineTypeSelected(TtsEngineType.NATIVE_SYSTEM) },
-                        shape = SegmentedButtonDefaults.itemShape(index = 3, count = 4),
+                        shape = SegmentedButtonDefaults.itemShape(index = 4, count = 5),
                         icon = {}
                     ) {
-                        Text("Hệ Thống", fontSize = 11.sp, maxLines = 1)
+                        Text("Máy", fontSize = 10.sp, maxLines = 1)
                     }
                 }
 
@@ -260,6 +271,148 @@ fun SettingsSheet(
 
             // 3. CẤU HÌNH GIỌNG THEO ENGINE
             when (settings.engineType) {
+                TtsEngineType.GOOGLE_ONLINE -> {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Google TTS Rõ Chữ (Trong Sáng • Êm Tai)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Surface(
+                                    color = Color(0xFF2E7D32).copy(alpha = 0.15f),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            Icons.Default.CheckCircle,
+                                            contentDescription = null,
+                                            tint = Color(0xFF2E7D32),
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            text = " Miễn phí 100% • Siêu nhanh ~150ms",
+                                            color = Color(0xFF2E7D32),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "Phát âm Tiếng Việt tách bạch rõ từng âm tiết, không nuốt chữ, không bao giờ lỗi tiếng Anh. Kết hợp thuật toán WSOLA giữ nguyên cao độ khi chỉnh tốc độ và bộ lọc Silk De-Esser 3.9kHz khử chói tai tuyệt đối.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Chọn âm sắc Google Rõ Chữ (4 cấu hình êm tai)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Mặc định: Thanh Hà",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+
+                        val googlePairs = GoogleTtsConstants.PRESET_VOICES.chunked(2)
+                        googlePairs.forEach { rowVoices ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                rowVoices.forEach { voice ->
+                                    val isSelected = voice.id == settings.selectedGoogleVoice
+                                    OutlinedCard(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { onGoogleVoiceSelected(voice.id) },
+                                        border = if (isSelected) BorderStroke(
+                                            2.dp,
+                                            MaterialTheme.colorScheme.primary
+                                        ) else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        colors = CardDefaults.outlinedCardColors(
+                                            containerColor = if (isSelected) {
+                                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                                            } else {
+                                                MaterialTheme.colorScheme.surface
+                                            }
+                                        )
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = voice.name,
+                                                    fontWeight = FontWeight.Bold,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (isSelected) {
+                                                    Icon(
+                                                        Icons.Default.CheckCircle,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = voice.gender,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Text(
+                                                text = voice.description,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.outline,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 TtsEngineType.EDGE_ONLINE -> {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -1058,7 +1211,8 @@ fun SettingsSheet(
 
             if (settings.engineType == TtsEngineType.VIENEU_ON_DEVICE ||
                 settings.engineType == TtsEngineType.PIPER_ON_DEVICE ||
-                settings.engineType == TtsEngineType.EDGE_ONLINE
+                settings.engineType == TtsEngineType.EDGE_ONLINE ||
+                settings.engineType == TtsEngineType.GOOGLE_ONLINE
             ) {
                 Column {
                     Row(

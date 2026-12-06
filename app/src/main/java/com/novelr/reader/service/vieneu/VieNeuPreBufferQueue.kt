@@ -5,6 +5,7 @@ import com.novelr.reader.model.TtsEngineType
 import com.novelr.reader.model.TtsSettings
 import com.novelr.reader.model.VieNeuModelStatus
 import com.novelr.reader.service.edgetts.EdgeTtsEngine
+import com.novelr.reader.service.googletts.GoogleTtsEngine
 import com.novelr.reader.service.piper.PiperEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -41,6 +42,7 @@ class VieNeuPreBufferQueue(
     private val vieneuEngine: VieNeuEngine,
     private val piperEngine: PiperEngine,
     private val edgeTtsEngine: EdgeTtsEngine,
+    private val googleTtsEngine: GoogleTtsEngine,
     private val scope: CoroutineScope
 ) {
     companion object {
@@ -50,6 +52,10 @@ class VieNeuPreBufferQueue(
         private const val EDGE_PARALLEL_PREFETCH_CONCURRENCY = 2
         private const val MIN_EDGE_LOOKAHEAD = 10
         private const val MAX_LOOKAHEAD = 12
+    }
+
+    private fun isNetworkStreamingEngine(type: TtsEngineType): Boolean {
+        return type == TtsEngineType.EDGE_ONLINE || type == TtsEngineType.GOOGLE_ONLINE
     }
 
     private val audioCache = ConcurrentHashMap<Int, ShortArray>()
@@ -71,7 +77,7 @@ class VieNeuPreBufferQueue(
      * - Với Piper / VieNeu Offline: đệm theo cài đặt người dùng (1..12 câu).
      */
     private fun resolveEffectiveLookahead(settings: TtsSettings): Int {
-        return if (settings.engineType == TtsEngineType.EDGE_ONLINE) {
+        return if (isNetworkStreamingEngine(settings.engineType)) {
             maxOf(settings.lookaheadBufferSize, MIN_EDGE_LOOKAHEAD).coerceIn(MIN_EDGE_LOOKAHEAD, MAX_LOOKAHEAD)
         } else {
             settings.lookaheadBufferSize.coerceIn(1, MAX_LOOKAHEAD)
@@ -113,10 +119,10 @@ class VieNeuPreBufferQueue(
             return cached
         }
 
-        // 2. Đường chạy ưu tiên số 1 cho Microsoft Edge TTS (Online Network I/O):
+        // 2. Đường chạy ưu tiên số 1 cho Google TTS & Microsoft Edge TTS (Online Network I/O):
         //    TUYỆT ĐỐI KHÔNG phóng hàng loạt job prefetch trước khi câu hiện tại (index) có âm thanh phát ra loa,
         //    tránh việc các luồng tải ngầm tranh băng thông và làm nghẽn câu người dùng đang chờ nghe.
-        if (settings.engineType == TtsEngineType.EDGE_ONLINE) {
+        if (isNetworkStreamingEngine(settings.engineType)) {
             evictOutsideWindow(index, lookahead)
 
             // Nếu câu hiện tại đang được tải ngầm dở dang trong inFlightEdgeJobs -> tận dụng luôn kết quả đó!
@@ -145,24 +151,37 @@ class VieNeuPreBufferQueue(
             val text = sentences.getOrNull(index) ?: return ShortArray(0)
             _isSynthesizing.value = true
             var prefetchTriggeredForNext = false
+            val clauseCallback: (ShortArray) -> Unit = { clausePcm ->
+                onClauseReady(clausePcm)
+                if (!prefetchTriggeredForNext) {
+                    prefetchTriggeredForNext = true
+                    triggerPrefetch(index + 1, sentences, settings)
+                }
+            }
             return try {
-                val synthesized = edgeTtsEngine.synthesizeStreaming(
-                    text = text,
-                    voiceId = settings.selectedEdgeVoice,
-                    speed = settings.speechRate,
-                    pitch = settings.pitch,
-                    sentencePauseMs = settings.sentencePauseMs,
-                    clausePauseMs = settings.clausePauseMs,
-                    warmVoiceFilter = settings.warmVoiceFilter,
-                    onClauseReady = { clausePcm ->
-                        onClauseReady(clausePcm)
-                        // Ngay khi câu hiện tại vừa bắt đầu phát ra loa, kích hoạt tải ngầm 10 câu tiếp theo
-                        if (!prefetchTriggeredForNext) {
-                            prefetchTriggeredForNext = true
-                            triggerPrefetch(index + 1, sentences, settings)
-                        }
-                    }
-                )
+                val synthesized = if (settings.engineType == TtsEngineType.GOOGLE_ONLINE) {
+                    googleTtsEngine.synthesizeStreaming(
+                        text = text,
+                        voiceId = settings.selectedGoogleVoice,
+                        speed = settings.speechRate,
+                        pitch = settings.pitch,
+                        sentencePauseMs = settings.sentencePauseMs,
+                        clausePauseMs = settings.clausePauseMs,
+                        warmVoiceFilter = settings.warmVoiceFilter,
+                        onClauseReady = clauseCallback
+                    )
+                } else {
+                    edgeTtsEngine.synthesizeStreaming(
+                        text = text,
+                        voiceId = settings.selectedEdgeVoice,
+                        speed = settings.speechRate,
+                        pitch = settings.pitch,
+                        sentencePauseMs = settings.sentencePauseMs,
+                        clausePauseMs = settings.clausePauseMs,
+                        warmVoiceFilter = settings.warmVoiceFilter,
+                        onClauseReady = clauseCallback
+                    )
+                }
                 if (synthesized.isNotEmpty()) {
                     audioCache[index] = synthesized
                     updateBufferedIndices()
@@ -250,6 +269,7 @@ class VieNeuPreBufferQueue(
         if (sentences.isEmpty() || startIndex >= sentences.size) return
 
         val isEngineReady = when (settings.engineType) {
+            TtsEngineType.GOOGLE_ONLINE,
             TtsEngineType.EDGE_ONLINE -> true
             TtsEngineType.PIPER_ON_DEVICE -> piperEngine.modelStatus.value == VieNeuModelStatus.READY
             TtsEngineType.VIENEU_ON_DEVICE -> vieneuEngine.modelStatus.value == VieNeuModelStatus.READY
@@ -260,11 +280,11 @@ class VieNeuPreBufferQueue(
         val lookahead = resolveEffectiveLookahead(settings)
         val endIndex = (startIndex + lookahead).coerceAtMost(sentences.size)
 
-        if (settings.engineType == TtsEngineType.EDGE_ONLINE) {
-            // Làm nóng trước hồ kết nối WebSocket của Edge TTS
-            edgeTtsEngine.warmUpPool(settings.selectedEdgeVoice)
+        if (isNetworkStreamingEngine(settings.engineType)) {
+            if (settings.engineType == TtsEngineType.EDGE_ONLINE) {
+                edgeTtsEngine.warmUpPool(settings.selectedEdgeVoice)
+            }
 
-            // Phóng các worker tải song song (tối đa 3 câu cùng lúc) mà không hủy các câu đang tải dở trong cửa sổ
             for (idx in startIndex until endIndex) {
                 if (audioCache.containsKey(idx)) continue
                 val existing = inFlightEdgeJobs[idx]
@@ -278,25 +298,36 @@ class VieNeuPreBufferQueue(
 
                         _isSynthesizing.value = true
                         try {
-                            val pcm = edgeTtsEngine.synthesize(
-                                text = sentence,
-                                voiceId = settings.selectedEdgeVoice,
-                                speed = settings.speechRate,
-                                pitch = settings.pitch,
-                                sentencePauseMs = settings.sentencePauseMs,
-                                clausePauseMs = settings.clausePauseMs,
-                                warmVoiceFilter = settings.warmVoiceFilter
-                            )
+                            val pcm = if (settings.engineType == TtsEngineType.GOOGLE_ONLINE) {
+                                googleTtsEngine.synthesize(
+                                    text = sentence,
+                                    voiceId = settings.selectedGoogleVoice,
+                                    speed = settings.speechRate,
+                                    pitch = settings.pitch,
+                                    sentencePauseMs = settings.sentencePauseMs,
+                                    clausePauseMs = settings.clausePauseMs,
+                                    warmVoiceFilter = settings.warmVoiceFilter
+                                )
+                            } else {
+                                edgeTtsEngine.synthesize(
+                                    text = sentence,
+                                    voiceId = settings.selectedEdgeVoice,
+                                    speed = settings.speechRate,
+                                    pitch = settings.pitch,
+                                    sentencePauseMs = settings.sentencePauseMs,
+                                    clausePauseMs = settings.clausePauseMs,
+                                    warmVoiceFilter = settings.warmVoiceFilter
+                                )
+                            }
                             if (isActive && pcm.isNotEmpty()) {
                                 audioCache[idx] = pcm
                                 updateBufferedIndices()
-                                Log.d(TAG, "Đã tải trước xong câu Edge TTS #$idx (${pcm.size} mẫu)")
                             }
                             pcm
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            Log.e(TAG, "Lỗi khi prefetch Edge câu $idx: ${e.message}")
+                            Log.e(TAG, "Lỗi khi prefetch Online TTS câu $idx: ${e.message}")
                             ShortArray(0)
                         } finally {
                             inFlightEdgeJobs.remove(idx)

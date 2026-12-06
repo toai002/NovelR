@@ -5,6 +5,7 @@ import com.novelr.reader.model.ReadingTheme
 import com.novelr.reader.model.TtsEngineType
 import com.novelr.reader.model.TtsSettings
 import com.novelr.reader.service.edgetts.EdgeTtsConstants
+import com.novelr.reader.service.googletts.GoogleTtsConstants
 import java.io.File
 
 object ReaderPreferences {
@@ -14,7 +15,9 @@ object ReaderPreferences {
     private const val KEY_VIENEU_VOICE = "vieneu_voice"
     private const val KEY_PIPER_VOICE = "piper_voice"
     private const val KEY_EDGE_VOICE = "edge_voice"
+    private const val KEY_GOOGLE_VOICE = "google_voice"
     private const val KEY_EDGE_FAST_MIGRATED = "edge_fast_v225_migrated"
+    private const val KEY_GOOGLE_V240_MIGRATED = "google_clear_v240_migrated"
     private const val KEY_SYSTEM_VOICE = "system_voice"
     private const val KEY_SPEECH_RATE = "speech_rate"
     private const val KEY_PITCH = "pitch"
@@ -34,11 +37,20 @@ object ReaderPreferences {
 
     fun loadSettings(context: Context): TtsSettings {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val engineTypeName = prefs.getString(KEY_ENGINE_TYPE, TtsEngineType.NATIVE_SYSTEM.name)
+        val migratedGoogleV240 = prefs.getBoolean(KEY_GOOGLE_V240_MIGRATED, false)
+        val engineTypeName = if (!migratedGoogleV240) {
+            prefs.edit()
+                .putString(KEY_ENGINE_TYPE, TtsEngineType.GOOGLE_ONLINE.name)
+                .putBoolean(KEY_GOOGLE_V240_MIGRATED, true)
+                .apply()
+            TtsEngineType.GOOGLE_ONLINE.name
+        } else {
+            prefs.getString(KEY_ENGINE_TYPE, TtsEngineType.GOOGLE_ONLINE.name)
+        }
         val engineType = try {
-            TtsEngineType.valueOf(engineTypeName ?: TtsEngineType.NATIVE_SYSTEM.name)
+            TtsEngineType.valueOf(engineTypeName ?: TtsEngineType.GOOGLE_ONLINE.name)
         } catch (_: Exception) {
-            TtsEngineType.NATIVE_SYSTEM
+            TtsEngineType.GOOGLE_ONLINE
         }
 
         val migratedFastEdge = prefs.getBoolean(KEY_EDGE_FAST_MIGRATED, false)
@@ -52,6 +64,8 @@ object ReaderPreferences {
             prefs.getString(KEY_EDGE_VOICE, TtsSettings.DEFAULT_EDGE_VOICE)
                 ?: TtsSettings.DEFAULT_EDGE_VOICE
         }
+        val rawGoogleVoice = prefs.getString(KEY_GOOGLE_VOICE, TtsSettings.DEFAULT_GOOGLE_VOICE)
+            ?: TtsSettings.DEFAULT_GOOGLE_VOICE
 
         return TtsSettings(
             speechRate = prefs.getFloat(KEY_SPEECH_RATE, TtsSettings.DEFAULT_SPEECH_RATE).coerceIn(0.5f, 2.0f),
@@ -64,6 +78,7 @@ object ReaderPreferences {
             selectedPiperVoice = prefs.getString(KEY_PIPER_VOICE, TtsSettings.DEFAULT_PIPER_VOICE)
                 ?: TtsSettings.DEFAULT_PIPER_VOICE,
             selectedEdgeVoice = EdgeTtsConstants.findById(rawEdgeVoice).id,
+            selectedGoogleVoice = GoogleTtsConstants.findById(rawGoogleVoice).id,
             lookaheadBufferSize = prefs.getInt(KEY_LOOKAHEAD, TtsSettings.DEFAULT_LOOKAHEAD).coerceIn(2, 12),
             sentencePauseMs = prefs.getInt(KEY_SENTENCE_PAUSE, TtsSettings.DEFAULT_SENTENCE_PAUSE_MS).coerceIn(200, 1200),
             clausePauseMs = prefs.getInt(KEY_CLAUSE_PAUSE, TtsSettings.DEFAULT_CLAUSE_PAUSE_MS).coerceIn(120, 600),
@@ -80,6 +95,7 @@ object ReaderPreferences {
             .putString(KEY_VIENEU_VOICE, settings.selectedVieNeuVoice)
             .putString(KEY_PIPER_VOICE, settings.selectedPiperVoice)
             .putString(KEY_EDGE_VOICE, settings.selectedEdgeVoice)
+            .putString(KEY_GOOGLE_VOICE, settings.selectedGoogleVoice)
             .putString(KEY_SYSTEM_VOICE, settings.selectedSystemVoice)
             .putFloat(KEY_SPEECH_RATE, settings.speechRate)
             .putFloat(KEY_PITCH, settings.pitch)

@@ -100,6 +100,7 @@ import com.novelr.reader.model.TtsEngineType
 import com.novelr.reader.model.TtsSettings
 import com.novelr.reader.model.VieNeuModelStatus
 import com.novelr.reader.service.edgetts.EdgeTtsConstants
+import com.novelr.reader.service.googletts.GoogleTtsConstants
 import com.novelr.reader.service.piper.PiperConstants
 import com.novelr.reader.service.vieneu.VieNeuConstants
 import com.novelr.reader.util.ReaderParagraph
@@ -204,6 +205,7 @@ fun ReaderScreen(
     onVieNeuVoiceSelected: (String) -> Unit,
     onPiperVoiceSelected: (String) -> Unit,
     onEdgeVoiceSelected: (String) -> Unit,
+    onGoogleVoiceSelected: (String) -> Unit = {},
     onLookaheadBufferSizeChange: (Int) -> Unit,
     onDownloadVieNeuModel: () -> Unit,
     onDownloadPiperModel: () -> Unit
@@ -255,6 +257,10 @@ fun ReaderScreen(
         EdgeTtsConstants.findById(uiState.settings.selectedEdgeVoice).name
     }
 
+    val activeGoogleVoiceName = remember(uiState.settings.selectedGoogleVoice) {
+        GoogleTtsConstants.findById(uiState.settings.selectedGoogleVoice).name
+    }
+
     val txtPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -302,6 +308,21 @@ fun ReaderScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             val rateText = String.format(Locale.US, "%.2fx", uiState.settings.speechRate)
                             when (uiState.settings.engineType) {
+                                TtsEngineType.GOOGLE_ONLINE -> {
+                                    Icon(
+                                        imageVector = Icons.Default.CloudQueue,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(12.dp),
+                                        tint = palette.accentColor
+                                    )
+                                    Text(
+                                        text = " Google Rõ Chữ ($activeGoogleVoiceName • $rateText) • Câu ${uiState.currentIndex + 1}/${uiState.sentences.size} ($progressPercent%)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.accentColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                                 TtsEngineType.EDGE_ONLINE -> {
                                     Icon(
                                         imageVector = Icons.Default.CloudQueue,
@@ -463,6 +484,7 @@ fun ReaderScreen(
                 onEngineTypeSelected = onEngineTypeSelected,
                 onPiperVoiceSelected = onPiperVoiceSelected,
                 onEdgeVoiceSelected = onEdgeVoiceSelected,
+                onGoogleVoiceSelected = onGoogleVoiceSelected,
                 onOpenFullSettings = { showSettingsSheet = true }
             )
         }
@@ -487,7 +509,8 @@ fun ReaderScreen(
                     currentSentenceIndex = uiState.currentIndex,
                     prebufferedIndices = if (uiState.settings.engineType == TtsEngineType.VIENEU_ON_DEVICE ||
                         uiState.settings.engineType == TtsEngineType.PIPER_ON_DEVICE ||
-                        uiState.settings.engineType == TtsEngineType.EDGE_ONLINE
+                        uiState.settings.engineType == TtsEngineType.EDGE_ONLINE ||
+                        uiState.settings.engineType == TtsEngineType.GOOGLE_ONLINE
                     ) {
                         uiState.prebufferedIndices
                     } else {
@@ -533,6 +556,7 @@ fun ReaderScreen(
             onVieNeuVoiceSelected = onVieNeuVoiceSelected,
             onPiperVoiceSelected = onPiperVoiceSelected,
             onEdgeVoiceSelected = onEdgeVoiceSelected,
+            onGoogleVoiceSelected = onGoogleVoiceSelected,
             onLookaheadBufferSizeChange = onLookaheadBufferSizeChange,
             onDownloadVieNeuModel = onDownloadVieNeuModel,
             onDownloadPiperModel = onDownloadPiperModel,
@@ -667,6 +691,7 @@ private fun AtReaderBottomConsole(
     onEngineTypeSelected: (TtsEngineType) -> Unit,
     onPiperVoiceSelected: (String) -> Unit,
     onEdgeVoiceSelected: (String) -> Unit,
+    onGoogleVoiceSelected: (String) -> Unit,
     onOpenFullSettings: () -> Unit
 ) {
     val totalSentences = uiState.sentences.size
@@ -675,6 +700,7 @@ private fun AtReaderBottomConsole(
     val isVieNeu = settings.engineType == TtsEngineType.VIENEU_ON_DEVICE
     val isPiper = settings.engineType == TtsEngineType.PIPER_ON_DEVICE
     val isEdge = settings.engineType == TtsEngineType.EDGE_ONLINE
+    val isGoogle = settings.engineType == TtsEngineType.GOOGLE_ONLINE
 
     var isDraggingSlider by remember { mutableStateOf(false) }
     var sliderPosition by remember(currentIndex) { mutableFloatStateOf(currentIndex.toFloat()) }
@@ -715,6 +741,11 @@ private fun AtReaderBottomConsole(
                                 .weight(1f)
                                 .horizontalScroll(rememberScrollState())
                         ) {
+                            FilterChip(
+                                selected = isGoogle,
+                                onClick = { onEngineTypeSelected(TtsEngineType.GOOGLE_ONLINE) },
+                                label = { Text("Google Rõ Chữ", fontSize = 12.sp) }
+                            )
                             FilterChip(
                                 selected = settings.engineType == TtsEngineType.NATIVE_SYSTEM,
                                 onClick = { onEngineTypeSelected(TtsEngineType.NATIVE_SYSTEM) },
@@ -774,6 +805,24 @@ private fun AtReaderBottomConsole(
                                     Icons.Default.KeyboardArrowDown,
                                     contentDescription = "Thu gọn",
                                     tint = palette.textSecondary
+                                )
+                            }
+                        }
+                    }
+
+                    if (isGoogle) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                        ) {
+                            GoogleTtsConstants.PRESET_VOICES.forEach { profile ->
+                                FilterChip(
+                                    selected = settings.selectedGoogleVoice == profile.id,
+                                    onClick = { onGoogleVoiceSelected(profile.id) },
+                                    label = { Text(profile.name, fontSize = 11.sp) }
                                 )
                             }
                         }
@@ -963,7 +1012,7 @@ private fun AtReaderBottomConsole(
                         color = palette.textSecondary
                     )
 
-                    if (isEdge) {
+                    if (isGoogle || isEdge) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
                                 imageVector = Icons.Default.CloudQueue,
@@ -971,8 +1020,9 @@ private fun AtReaderBottomConsole(
                                 modifier = Modifier.size(11.dp),
                                 tint = if (uiState.isSynthesizing) palette.accentColor else Color(0xFF2E7D32)
                             )
+                            val engineShort = if (isGoogle) "Google" else "Edge"
                             val statusText = if (uiState.isSynthesizing) {
-                                " Đang tải Edge..."
+                                " Đang tải $engineShort..."
                             } else {
                                 " Đệm: ${uiState.prebufferedIndices.size} câu"
                             }
