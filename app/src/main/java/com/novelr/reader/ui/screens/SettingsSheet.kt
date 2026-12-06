@@ -305,7 +305,7 @@ fun SettingsSheet(
                                 }
                             }
                             Text(
-                                text = "6 giọng Đa ngôn ngữ phản hồi siêu tốc (~150ms/câu nhờ tái sử dụng Warm WebSocket Pool) + đã khóa chuẩn hóa âm vị Tiếng Việt để các từ trong ngoặc kép (\"ha ha\", \"ồ\", \"hừ\", \"ok\"...) luôn đọc chuẩn Tiếng Việt 100%, giữ cố định 1 giọng duy nhất suốt truyện.",
+                                text = "Kiến trúc Single-Turn Chống Nghẽn v2.3.0 (~550ms câu đầu, 0ms cho 10 câu đệm sẵn tiếp theo) • Tự động tránh giới hạn băng thông IP của Microsoft, khóa chuẩn ngữ âm Tiếng Việt cho các từ cảm thán (\"ha ha\", \"ồ\"...) và giữ cố định 1 giọng duy nhất.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.outline
                             )

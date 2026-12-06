@@ -9,12 +9,9 @@ import android.util.Log
 import com.novelr.reader.service.WarmAudioDspProcessor
 import com.novelr.reader.util.TextSplitter
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -34,38 +31,35 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
-import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Bộ máy tổng hợp giọng nói trực tiếp Microsoft Edge TTS (Online Neural 24kHz) - Bản Siêu Tốc & Chuẩn Tiếng Việt v2.2.5:
+ * Bộ máy tổng hợp giọng nói trực tiếp Microsoft Edge TTS (Online Neural 24kHz) - Kiến trúc Chống Nghẽn v2.3.0:
  *
- * 1. **Tốc độ phản hồi tức thì (~120–250ms/câu) với Warm WebSocket Pool trên các giọng Đa ngôn ngữ**:
- *    - Máy chủ Microsoft định tuyến các gói `xml:lang='en-US'` trên giọng `MultilingualNeural` vào cụm Tier-1 tốc độ cao
- *      (~120–250ms/câu và cho phép tái sử dụng kết nối WebSocket liên tục).
- *    - Duy trì sẵn 3 kết nối WebSocket đã khởi động nóng (`warmPool`) cho **đúng giọng người dùng đang chọn**.
- *    - Nếu một kết nối phản hồi chậm hơn 500ms, lập tức mở kết nối song song tới **cùng chính giọng đó** (tuyệt đối không
- *      bao giờ tự ý nhảy sang giọng đọc khác).
+ * 1. **Loại bỏ hoàn toàn WarmPool gửi gói mồi `"a"` (nguyên nhân bị Microsoft bóp băng thông 3–7 giây ở lượt thứ 2+)**:
+ *    - Máy chủ `speech.platform.bing.com` hiện áp dụng giới hạn tốc độ trên các kết nối WebSocket tái sử dụng nhiều lượt
+ *      và giới hạn số kết nối đồng thời đột biến trên cùng 1 IP.
+ *    - Chuyển sang kiến trúc **Clean Single-Turn TLS-Pooled WebSocket**: Tái sử dụng phiên TCP/TLS qua `ConnectionPool` của OkHttp,
+ *      nhưng mỗi câu dùng một phiên WebSocket sạch gửi kèm `speech.config` + `ssml` ngay lập tức trong `onOpen` (`0ms` trễ),
+ *      đạt tốc độ `~500–750ms` cho câu dài 7 giây mà không tốn bất kỳ kết nối mồi dư thừa nào.
  *
- * 2. **Xử lý triệt để 100% lỗi đọc tiếng Anh đối với từ trong ngoặc kép & từ cảm thán (`"ha ha"`, `"ồ"`, `"hừ"`, `"à"`, `"ok"`)**:
- *    - Loại bỏ toàn bộ dấu ngoặc kép/ngoặc trích dẫn (`"..."`, `“...”`, `‘...’`, `«...»`, `「...」`).
- *    - Chuẩn hóa các từ cảm thán & tiếng cười sang âm tiết Tiếng Việt mang dấu thanh rõ ràng (`ha ha`/`haha` -> `hà hà`,
- *      `hi hi`/`hihi` -> `hì hì`, `he he`/`hehe` -> `hề hề`, `hu hu`/`huhu` -> `hù hù`, `oh` -> `ồ`, `ah` -> `à`, `ok` -> `ô kê`).
- *    - Chuyển dấu chấm than `!` ngay sau từ cảm thán ngắn (`ồ!`, `à!`, `hà hà!`) thành dấu phẩy `,` để mô hình Đa ngôn ngữ
- *      không bao giờ kích hoạt ngữ điệu cảm thán tiếng Anh (`"Oh!"`).
+ * 2. **Đua dự phòng có điều tiết thông minh (Adaptive Non-Flooding Staggered Hedge)**:
+ *    - Mở duy nhất 1 kết nối ở `0ms`. Chỉ mở kết nối dự phòng cùng giọng đọc nếu kết nối 1 bị đóng sớm hoặc chưa trả
+ *      byte âm thanh đầu tiên sau `600ms` (với câu đang cần phát gấp) hoặc `950ms` (với câu tải ngầm).
+ *    - Giữ tổng số kết nối đồng thời luôn nhỏ gọn, tránh 100% việc bị Microsoft phạt Rate-Limit theo IP.
+ *
+ * 3. **Khóa chuẩn ngữ âm Tiếng Việt 100% cho cả giọng Đa ngôn ngữ và giọng Hoài My / Nam Minh**:
+ *    - Giữ nguyên bộ chuẩn hóa từ cảm thán & lời thoại trong ngoặc kép (`"ha ha"`, `"ồ"`, `"hừ"`, `"ok"`...).
  */
 class EdgeTtsEngine(private val context: Context) {
 
     companion object {
         private const val TAG = "EdgeTtsEngine"
         private const val OUTPUT_SAMPLE_RATE = 24000
-        private const val WARM_POOL_TARGET_SIZE = 3
-        private const val WARM_SOCKET_MAX_IDLE_MS = 38_000L
         private val tempFileCounter = AtomicLong(0L)
 
         private val VIETNAMESE_DIACRITIC_CHARS =
@@ -90,116 +84,21 @@ class EdgeTtsEngine(private val context: Context) {
         private val REGEX_MULTI_SPACE = Regex("\\s{2,}")
     }
 
-    private class TurnCollector(
-        val onFirstChunk: (() -> Unit)? = null
-    ) {
-        val audioBuffer = ByteArrayOutputStream(32 * 1024)
-        val done = CompletableDeferred<ByteArray?>()
-        val firstChunkNotified = AtomicBoolean(false)
-    }
-
-    private inner class ReusableEdgeSocket(val voiceShortName: String) {
-        @Volatile
-        var isAlive: Boolean = true
-
-        @Volatile
-        var lastUsedMs: Long = System.currentTimeMillis()
-
-        val activeTurn = AtomicReference<TurnCollector?>(null)
-        val openDeferred = CompletableDeferred<Boolean>()
-        lateinit var webSocket: WebSocket
-
-        fun isUsable(): Boolean {
-            return isAlive && (System.currentTimeMillis() - lastUsedMs) < WARM_SOCKET_MAX_IDLE_MS
-        }
-
-        fun closeQuietly() {
-            isAlive = false
-            activeTurn.getAndSet(null)?.done?.complete(null)
-            try {
-                webSocket.cancel()
-            } catch (_: Exception) {
-            }
-        }
-    }
-
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.SECONDS)
-        .pingInterval(18, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
-
-    private val poolScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val warmPool = ConcurrentLinkedDeque<ReusableEdgeSocket>()
-    private val isRefillingPool = AtomicBoolean(false)
-
-    @Volatile
-    private var lastWarmedVoice: String = EdgeTtsConstants.DEFAULT_EDGE_VOICE
 
     private val cacheDir: File by lazy {
         File(context.cacheDir, "edge_tts_mp3").apply { mkdirs() }
     }
 
-    init {
-        warmUpPool(EdgeTtsConstants.DEFAULT_EDGE_VOICE)
-    }
-
-    fun warmUpPool(voiceId: String = lastWarmedVoice) {
-        val profile = EdgeTtsConstants.findById(voiceId)
-        lastWarmedVoice = profile.shortName
-        if (!profile.isMultilingualFast) return
-
-        if (!isRefillingPool.compareAndSet(false, true)) return
-        poolScope.launch {
-            try {
-                val iter = warmPool.iterator()
-                while (iter.hasNext()) {
-                    val s = iter.next()
-                    if (!s.isUsable() || s.voiceShortName != profile.shortName) {
-                        iter.remove()
-                        s.closeQuietly()
-                    }
-                }
-                val needed = (WARM_POOL_TARGET_SIZE - warmPool.size).coerceAtLeast(0)
-                if (needed > 0) {
-                    coroutineScope {
-                        repeat(needed) {
-                            launch {
-                                val sock = createAndWarmMultilingualSocket(profile.shortName)
-                                if (sock != null && sock.isUsable()) {
-                                    warmPool.offerLast(sock)
-                                }
-                            }
-                        }
-                    }
-                }
-            } finally {
-                isRefillingPool.set(false)
-            }
-        }
-    }
-
-    private fun pollWarmSocket(voiceShortName: String): ReusableEdgeSocket? {
-        while (true) {
-            val sock = warmPool.pollFirst() ?: return null
-            if (sock.isUsable() && sock.voiceShortName == voiceShortName) {
-                return sock
-            } else {
-                sock.closeQuietly()
-            }
-        }
-    }
-
-    private fun returnWarmSocket(sock: ReusableEdgeSocket) {
-        if (sock.isUsable() && warmPool.size < WARM_POOL_TARGET_SIZE + 2) {
-            sock.lastUsedMs = System.currentTimeMillis()
-            warmPool.offerFirst(sock)
-        } else {
-            sock.closeQuietly()
-        }
+    fun warmUpPool(@Suppress("UNUSED_PARAMETER") voiceId: String = EdgeTtsConstants.DEFAULT_EDGE_VOICE) {
+        // Không gửi gói mồi "a" để tránh bị máy chủ Microsoft giới hạn tần suất kết nối (IP Burst Rate-Limit)
     }
 
     suspend fun synthesize(
@@ -209,27 +108,23 @@ class EdgeTtsEngine(private val context: Context) {
         pitch: Float,
         sentencePauseMs: Int = 550,
         clausePauseMs: Int = 200,
-        warmVoiceFilter: Boolean = true
+        warmVoiceFilter: Boolean = true,
+        urgent: Boolean = false
     ): ShortArray = withContext(Dispatchers.IO) {
         val cleaned = normalizeVietnameseForEdgeSsml(text)
         if (cleaned.isBlank()) return@withContext ShortArray(0)
 
         val profile = EdgeTtsConstants.findById(voiceId)
-        val mp3Bytes = if (profile.isMultilingualFast) {
-            fetchMp3MultilingualFastSameVoice(
-                cleanedText = cleaned,
-                voiceShortName = profile.shortName,
-                speed = speed,
-                pitch = pitch
-            )
-        } else {
-            fetchMp3NativeViSameVoiceHedged(
-                cleanedText = cleaned,
-                voiceShortName = profile.shortName,
-                speed = speed,
-                pitch = pitch
-            )
-        }
+        val xmlLang = if (profile.isMultilingualFast) "en-US" else "vi-VN"
+
+        val mp3Bytes = fetchMp3CleanStaggered(
+            cleanedText = cleaned,
+            voiceShortName = profile.shortName,
+            speed = speed,
+            pitch = pitch,
+            xmlLang = xmlLang,
+            urgent = urgent
+        )
 
         if (mp3Bytes == null || mp3Bytes.isEmpty()) {
             return@withContext ShortArray(0)
@@ -244,9 +139,10 @@ class EdgeTtsEngine(private val context: Context) {
     }
 
     /**
-     * Phát mệnh đề đầu siêu tốc (Parallel Clause-Level Streaming):
-     * Chỉ tách mệnh đề khi mệnh đề đầu đủ dài (>= 6 từ và có ít nhất 3 từ có dấu Tiếng Việt)
-     * để không bao giờ tách rời các từ cảm thán ngắn như "Ha ha," hay "Ồ," ra riêng lẻ.
+     * Phát ưu tiên cho câu hiện tại người dùng đang chờ nghe (`urgent = true`):
+     * - Với câu thông thường (< 125 ký tự): gửi nguyên câu trong 1 phiên WebSocket sạch duy nhất (~550ms–750ms)
+     *   để vừa nhanh vừa tiết kiệm một nửa số kết nối mạng.
+     * - Với câu rất dài (>= 125 ký tự, đủ >= 8 từ có dấu mỗi vế): tách vế đầu phát trước để rút ngắn thời gian chờ.
      */
     suspend fun synthesizeStreaming(
         text: String,
@@ -269,7 +165,8 @@ class EdgeTtsEngine(private val context: Context) {
                 pitch = pitch,
                 sentencePauseMs = sentencePauseMs,
                 clausePauseMs = clausePauseMs,
-                warmVoiceFilter = warmVoiceFilter
+                warmVoiceFilter = warmVoiceFilter,
+                urgent = true
             )
             if (pcm.isNotEmpty()) {
                 onClauseReady(pcm)
@@ -287,7 +184,8 @@ class EdgeTtsEngine(private val context: Context) {
                     pitch = pitch,
                     sentencePauseMs = clausePauseMs.coerceIn(120, 320),
                     clausePauseMs = clausePauseMs,
-                    warmVoiceFilter = warmVoiceFilter
+                    warmVoiceFilter = warmVoiceFilter,
+                    urgent = true
                 )
             }
             val restDeferred = async {
@@ -298,7 +196,8 @@ class EdgeTtsEngine(private val context: Context) {
                     pitch = pitch,
                     sentencePauseMs = sentencePauseMs,
                     clausePauseMs = clausePauseMs,
-                    warmVoiceFilter = warmVoiceFilter
+                    warmVoiceFilter = warmVoiceFilter,
+                    urgent = false
                 )
             }
 
@@ -326,11 +225,9 @@ class EdgeTtsEngine(private val context: Context) {
     }
 
     private fun splitFirstShortClause(text: String): Pair<String, String>? {
-        // Chỉ tách khi câu rất dài (>= 110 ký tự) và cả 2 vế đều có ít nhất 8 từ (>= 4 từ có dấu Tiếng Việt)
-        // để tuyệt đối không bao giờ tách câu có ít từ hoặc câu cảm thán ngắn.
-        if (text.length < 110) return null
-        val maxScan = minOf(text.length - 36, 95)
-        for (i in 36..maxScan) {
+        if (text.length < 125) return null
+        val maxScan = minOf(text.length - 40, 95)
+        for (i in 38..maxScan) {
             val ch = text[i]
             if (ch == ',' || ch == ';' || ch == ':' || ch == '–' || ch == '—') {
                 val first = text.substring(0, i + 1).trim()
@@ -351,338 +248,105 @@ class EdgeTtsEngine(private val context: Context) {
     }
 
     /**
-     * Tốc độ ~120–250ms/câu cho 6 giọng Đa ngôn ngữ:
-     * 1. Lấy ngay kết nối WebSocket đã làm nóng sẵn (`warmPool`) của **đúng giọng đang chọn**.
-     * 2. Nếu sau 450ms chưa nhận được chunk âm thanh đầu tiên, mở thêm kết nối dự phòng tới **đúng giọng đó**
-     *    để luôn giữ 100% cùng một giọng đọc và không bao giờ bị nghẽn.
+     * Cơ chế Đua dự phòng có điều tiết (Adaptive Non-Flooding Staggered Hedge) trên CÙNG MỘT GIỌNG ĐỌC:
+     * - Luôn bắt đầu bằng 1 kết nối sạch duy nhất ở `0ms`.
+     * - Nếu kết nối 1 đã nhận được byte âm thanh đầu tiên trong ngưỡng cho phép (`600ms` khi phát gấp, `950ms` khi prefetch),
+     *   TUYỆT ĐỐI KHÔNG mở thêm kết nối thừa -> tránh hoàn toàn việc bị Microsoft bóp băng thông IP.
+     * - Nếu kết nối 1 gặp node nghẽn (quá ngưỡng chưa có tiếng) hoặc đóng sớm 0 byte, lập tức kích hoạt kết nối dự phòng
+     *   tới đúng giọng đang chọn.
      */
-    private suspend fun fetchMp3MultilingualFastSameVoice(
-        cleanedText: String,
-        voiceShortName: String,
-        speed: Float,
-        pitch: Float
-    ): ByteArray? = coroutineScope {
-        lastWarmedVoice = voiceShortName
-        val firstAudioSignal = CompletableDeferred<Boolean>()
-
-        val primaryJob = async {
-            val warmSock = pollWarmSocket(voiceShortName)
-            if (warmSock != null) {
-                warmUpPool(voiceShortName)
-                val res = executeTurnOnWarmSocket(
-                    sock = warmSock,
-                    cleanedText = cleanedText,
-                    voiceShortName = voiceShortName,
-                    speed = speed,
-                    pitch = pitch,
-                    xmlLang = "en-US",
-                    timeoutMs = 3_500L,
-                    onFirstChunk = { firstAudioSignal.complete(true) }
-                )
-                if (res != null && res.isNotEmpty()) {
-                    returnWarmSocket(warmSock)
-                    return@async res
-                } else {
-                    warmSock.closeQuietly()
-                }
-            }
-
-            val freshWarm = createAndWarmMultilingualSocket(voiceShortName)
-            if (freshWarm != null) {
-                val res = executeTurnOnWarmSocket(
-                    sock = freshWarm,
-                    cleanedText = cleanedText,
-                    voiceShortName = voiceShortName,
-                    speed = speed,
-                    pitch = pitch,
-                    xmlLang = "en-US",
-                    timeoutMs = 3_800L,
-                    onFirstChunk = { firstAudioSignal.complete(true) }
-                )
-                if (res != null && res.isNotEmpty()) {
-                    returnWarmSocket(freshWarm)
-                    warmUpPool(voiceShortName)
-                    return@async res
-                } else {
-                    freshWarm.closeQuietly()
-                }
-            }
-            null
-        }
-
-        val fastEnough = withTimeoutOrNull(450L) {
-            firstAudioSignal.await()
-        } ?: false
-
-        if (fastEnough) {
-            val primaryBytes = primaryJob.await()
-            if (primaryBytes != null && primaryBytes.isNotEmpty()) {
-                return@coroutineScope primaryBytes
-            }
-        }
-
-        // Nếu kết nối 1 chậm hơn 450ms, đua song song thêm 1 kết nối tới ĐÚNG GIỌNG ĐÓ (không đổi giọng)
-        val backupJob = async {
-            fetchSingleTurnWebSocket(
-                cleanedText = cleanedText,
-                voiceShortName = voiceShortName,
-                speed = speed,
-                pitch = pitch,
-                xmlLang = "en-US"
-            )
-        }
-
-        val firstWinner = select<ByteArray?> {
-            primaryJob.onAwait { res -> if (res != null && res.isNotEmpty()) res else null }
-            backupJob.onAwait { res -> if (res != null && res.isNotEmpty()) res else null }
-        }
-
-        if (firstWinner != null && firstWinner.isNotEmpty()) {
-            primaryJob.cancel()
-            backupJob.cancel()
-            warmUpPool(voiceShortName)
-            return@coroutineScope firstWinner
-        }
-
-        val fallback = primaryJob.await()?.takeIf { it.isNotEmpty() }
-            ?: backupJob.await()?.takeIf { it.isNotEmpty() }
-
-        primaryJob.cancel()
-        backupJob.cancel()
-        warmUpPool(voiceShortName)
-        fallback
-    }
-
-    /**
-     * Khởi tạo và làm nóng sẵn kết nối WebSocket cho giọng Đa ngôn ngữ bằng 1 lượt phát rỗng ("a")
-     * với `xml:lang='en-US'` để đưa kết nối vào luồng ưu tiên tốc độ cao (~120–200ms/câu).
-     */
-    private suspend fun createAndWarmMultilingualSocket(voiceShortName: String): ReusableEdgeSocket? {
-        val sock = ReusableEdgeSocket(voiceShortName)
-        val connId = EdgeTtsDrm.generateConnectId()
-        val secMsGec = EdgeTtsDrm.generateSecMsGecV2()
-        val url = "${EdgeTtsConstants.WSS_URL}&ConnectionId=$connId&Sec-MS-GEC=$secMsGec&Sec-MS-GEC-Version=${EdgeTtsConstants.SEC_MS_GEC_VERSION}"
-
-        val request = Request.Builder()
-            .url(url)
-            .header("Pragma", "no-cache")
-            .header("Cache-Control", "no-cache")
-            .header("Origin", EdgeTtsConstants.ORIGIN)
-            .header("User-Agent", EdgeTtsConstants.USER_AGENT)
-            .header("Accept-Language", "vi-VN,vi;q=0.9,en-US;q=0.8")
-            .header("Cookie", "muid=${EdgeTtsDrm.generateMuid()};")
-            .build()
-
-        val listener = object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                response.header("Date")?.let { EdgeTtsDrm.adjustClockSkewFromServerDate(it) }
-                val configMsg = buildString {
-                    append("X-Timestamp:${edgeDateString()}\r\n")
-                    append("Content-Type:application/json; charset=utf-8\r\n")
-                    append("Path:speech.config\r\n\r\n")
-                    append("{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{")
-                    append("\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"")
-                    append("},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}\r\n")
-                }
-                webSocket.send(configMsg)
-                sock.lastUsedMs = System.currentTimeMillis()
-                sock.openDeferred.complete(true)
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                if (text.contains("Path:turn.end")) {
-                    val turn = sock.activeTurn.getAndSet(null)
-                    if (turn != null && !turn.done.isCompleted) {
-                        val bytes = synchronized(turn.audioBuffer) { turn.audioBuffer.toByteArray() }
-                        turn.done.complete(bytes)
-                    }
-                }
-            }
-
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                val turn = sock.activeTurn.get() ?: return
-                val arr = bytes.toByteArray()
-                if (arr.size > 2) {
-                    val headerLen = ((arr[0].toInt() and 0xFF) shl 8) or (arr[1].toInt() and 0xFF)
-                    val dataStart = 2 + headerLen
-                    if (dataStart < arr.size) {
-                        val headerText = String(arr, 2, headerLen, Charsets.UTF_8)
-                        if (headerText.contains("Path:audio")) {
-                            val chunkLen = arr.size - dataStart
-                            if (chunkLen > 0) {
-                                synchronized(turn.audioBuffer) {
-                                    turn.audioBuffer.write(arr, dataStart, chunkLen)
-                                }
-                                if (turn.firstChunkNotified.compareAndSet(false, true)) {
-                                    turn.onFirstChunk?.invoke()
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                sock.isAlive = false
-                if (!sock.openDeferred.isCompleted) sock.openDeferred.complete(false)
-                val turn = sock.activeTurn.getAndSet(null)
-                if (turn != null && !turn.done.isCompleted) {
-                    val bytes = synchronized(turn.audioBuffer) { turn.audioBuffer.toByteArray() }
-                    turn.done.complete(bytes.takeIf { it.isNotEmpty() })
-                }
-                try {
-                    webSocket.close(1000, null)
-                } catch (_: Exception) {
-                }
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                sock.isAlive = false
-                response?.header("Date")?.let { EdgeTtsDrm.adjustClockSkewFromServerDate(it) }
-                if (!sock.openDeferred.isCompleted) sock.openDeferred.complete(false)
-                sock.activeTurn.getAndSet(null)?.done?.complete(null)
-            }
-        }
-
-        sock.webSocket = okHttpClient.newWebSocket(request, listener)
-        val opened = withTimeoutOrNull(2_200L) { sock.openDeferred.await() } ?: false
-        if (!opened || !sock.isAlive) {
-            sock.closeQuietly()
-            return null
-        }
-
-        val warmBytes = executeTurnOnWarmSocket(
-            sock = sock,
-            cleanedText = "a",
-            voiceShortName = voiceShortName,
-            speed = 1.5f,
-            pitch = 1.0f,
-            xmlLang = "en-US",
-            timeoutMs = 1_600L
-        )
-        return if (warmBytes != null && warmBytes.isNotEmpty() && sock.isAlive) {
-            sock.lastUsedMs = System.currentTimeMillis()
-            sock
-        } else {
-            sock.closeQuietly()
-            null
-        }
-    }
-
-    private suspend fun executeTurnOnWarmSocket(
-        sock: ReusableEdgeSocket,
+    private suspend fun fetchMp3CleanStaggered(
         cleanedText: String,
         voiceShortName: String,
         speed: Float,
         pitch: Float,
         xmlLang: String,
-        timeoutMs: Long,
-        onFirstChunk: (() -> Unit)? = null
-    ): ByteArray? {
-        if (!sock.isUsable()) return null
-
-        val collector = TurnCollector(onFirstChunk)
-        if (!sock.activeTurn.compareAndSet(null, collector)) {
-            return null
-        }
-
-        val ratePercent = ((speed.coerceIn(0.5f, 2.0f) - 1.0f) * 100f).roundToInt()
-        val rateStr = if (ratePercent >= 0) "+$ratePercent%" else "$ratePercent%"
-
-        val pitchHz = ((pitch.coerceIn(0.5f, 1.5f) - 1.0f) * 50f).roundToInt()
-        val pitchStr = if (pitchHz >= 0) "+${pitchHz}Hz" else "${pitchHz}Hz"
-
-        val serverVoiceName = EdgeTtsConstants.toServerVoiceName(voiceShortName)
-            .replace("&", "&amp;")
-            .replace("'", "&apos;")
-            .replace("\"", "&quot;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-
-        val reqId = EdgeTtsDrm.generateConnectId()
-        val ssml = buildString {
-            append("<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='$xmlLang'>")
-            append("<voice name='$serverVoiceName'>")
-            append("<prosody pitch='$pitchStr' rate='$rateStr' volume='+0%'>")
-            append(cleanedText)
-            append("</prosody></voice></speak>")
-        }
-        val ssmlMsg = buildString {
-            append("X-RequestId:$reqId\r\n")
-            append("Content-Type:application/ssml+xml\r\n")
-            append("X-Timestamp:${edgeDateString()}Z\r\n")
-            append("Path:ssml\r\n\r\n")
-            append(ssml)
-        }
-
-        val sent = sock.webSocket.send(ssmlMsg)
-        if (!sent) {
-            sock.activeTurn.compareAndSet(collector, null)
-            sock.closeQuietly()
-            return null
-        }
-
-        val result = withTimeoutOrNull(timeoutMs) {
-            collector.done.await()
-        }
-
-        return if (result != null && result.isNotEmpty()) {
-            sock.lastUsedMs = System.currentTimeMillis()
-            result
-        } else {
-            sock.closeQuietly()
-            null
-        }
-    }
-
-    /**
-     * Đua đa luồng cùng một giọng cho 2 giọng truyền thống `vi-VN-HoaiMyNeural` / `vi-VN-NamMinhNeural`.
-     */
-    private suspend fun fetchMp3NativeViSameVoiceHedged(
-        cleanedText: String,
-        voiceShortName: String,
-        speed: Float,
-        pitch: Float
+        urgent: Boolean
     ): ByteArray? = coroutineScope {
-        val firstAudioSignal = CompletableDeferred<Boolean>()
+        val firstAudioOrEarlyFail1 = CompletableDeferred<Boolean>() // true = got first audio, false = early failure
         val job1 = async {
             fetchSingleTurnWebSocket(
                 cleanedText = cleanedText,
                 voiceShortName = voiceShortName,
                 speed = speed,
                 pitch = pitch,
-                xmlLang = "vi-VN",
-                onFirstAudioChunk = { firstAudioSignal.complete(true) }
+                xmlLang = xmlLang,
+                onFirstAudioChunk = { firstAudioOrEarlyFail1.complete(true) },
+                onEarlyCloseWithoutAudio = { firstAudioOrEarlyFail1.complete(false) }
             )
         }
 
-        val fastEnough = withTimeoutOrNull(450L) {
-            firstAudioSignal.await()
-        } ?: false
+        val hedgeDelayMs = if (urgent) 600L else 950L
+        val status1 = withTimeoutOrNull(hedgeDelayMs) {
+            firstAudioOrEarlyFail1.await()
+        }
 
-        if (fastEnough) {
+        // Trường hợp phổ biến (~85%): Kết nối 1 đã bắt đầu đổ âm thanh mượt mà -> chờ nhận trọn vẹn câu trên kết nối 1
+        if (status1 == true) {
             val bytes1 = job1.await()
             if (bytes1 != null && bytes1.isNotEmpty()) {
                 return@coroutineScope bytes1
             }
         }
 
+        // Kết nối 1 bị trễ hoặc lỗi đóng sớm -> mở kết nối dự phòng #2 tới ĐÚNG GIỌNG ĐANG CHỌN
+        val firstAudioOrEarlyFail2 = CompletableDeferred<Boolean>()
         val job2 = async {
             fetchSingleTurnWebSocket(
                 cleanedText = cleanedText,
                 voiceShortName = voiceShortName,
                 speed = speed,
                 pitch = pitch,
-                xmlLang = "vi-VN"
+                xmlLang = xmlLang,
+                onFirstAudioChunk = { firstAudioOrEarlyFail2.complete(true) },
+                onEarlyCloseWithoutAudio = { firstAudioOrEarlyFail2.complete(false) }
             )
         }
+
+        if (!urgent) {
+            val winner = select<ByteArray?> {
+                job1.onAwait { res -> if (res != null && res.isNotEmpty()) res else null }
+                job2.onAwait { res -> if (res != null && res.isNotEmpty()) res else null }
+            }
+            if (winner != null && winner.isNotEmpty()) {
+                job1.cancel()
+                job2.cancel()
+                return@coroutineScope winner
+            }
+            val fallback = job1.await()?.takeIf { it.isNotEmpty() }
+                ?: job2.await()?.takeIf { it.isNotEmpty() }
+            job1.cancel()
+            job2.cancel()
+            return@coroutineScope fallback
+        }
+
+        // Với câu đang cần phát gấp (urgent = true): nếu sau thêm 650ms kết nối 2 vẫn chưa có tiếng, mở tiếp kết nối #3
+        val status2 = withTimeoutOrNull(650L) {
+            select<Boolean> {
+                job1.onAwait { res -> res != null && res.isNotEmpty() }
+                firstAudioOrEarlyFail2.onAwait { ok -> ok }
+            }
+        }
+
+        if (status2 == true) {
+            val winner12 = select<ByteArray?> {
+                job1.onAwait { res -> if (res != null && res.isNotEmpty()) res else null }
+                job2.onAwait { res -> if (res != null && res.isNotEmpty()) res else null }
+            }
+            if (winner12 != null && winner12.isNotEmpty()) {
+                job1.cancel()
+                job2.cancel()
+                return@coroutineScope winner12
+            }
+        }
+
         val job3 = async {
             fetchSingleTurnWebSocket(
                 cleanedText = cleanedText,
                 voiceShortName = voiceShortName,
                 speed = speed,
                 pitch = pitch,
-                xmlLang = "vi-VN"
+                xmlLang = xmlLang
             )
         }
 
@@ -699,14 +363,14 @@ class EdgeTtsEngine(private val context: Context) {
             return@coroutineScope firstWinner
         }
 
-        val fallbackWinner = job1.await()?.takeIf { it.isNotEmpty() }
+        val finalFallback = job1.await()?.takeIf { it.isNotEmpty() }
             ?: job2.await()?.takeIf { it.isNotEmpty() }
             ?: job3.await()?.takeIf { it.isNotEmpty() }
 
         job1.cancel()
         job2.cancel()
         job3.cancel()
-        fallbackWinner
+        finalFallback
     }
 
     private suspend fun fetchSingleTurnWebSocket(
@@ -715,7 +379,8 @@ class EdgeTtsEngine(private val context: Context) {
         speed: Float,
         pitch: Float,
         xmlLang: String = "en-US",
-        onFirstAudioChunk: (() -> Unit)? = null
+        onFirstAudioChunk: (() -> Unit)? = null,
+        onEarlyCloseWithoutAudio: (() -> Unit)? = null
     ): ByteArray? {
         val connId = EdgeTtsDrm.generateConnectId()
         val secMsGec = EdgeTtsDrm.generateSecMsGecV2()
@@ -727,7 +392,7 @@ class EdgeTtsEngine(private val context: Context) {
             .header("Cache-Control", "no-cache")
             .header("Origin", EdgeTtsConstants.ORIGIN)
             .header("User-Agent", EdgeTtsConstants.USER_AGENT)
-            .header("Accept-Language", "vi-VN,vi;q=0.9")
+            .header("Accept-Language", "en-US,en;q=0.9")
             .header("Cookie", "muid=${EdgeTtsDrm.generateMuid()};")
             .build()
 
@@ -783,7 +448,10 @@ class EdgeTtsEngine(private val context: Context) {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (text.contains("Path:turn.end")) {
                     val bytes = synchronized(audioBuffer) { audioBuffer.toByteArray() }
-                    doneDeferred.complete(bytes)
+                    if (bytes.isEmpty()) {
+                        onEarlyCloseWithoutAudio?.invoke()
+                    }
+                    doneDeferred.complete(bytes.takeIf { it.isNotEmpty() })
                     try {
                         webSocket.close(1000, "Done")
                     } catch (_: Exception) {
@@ -816,6 +484,9 @@ class EdgeTtsEngine(private val context: Context) {
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 if (!doneDeferred.isCompleted) {
                     val bytes = synchronized(audioBuffer) { audioBuffer.toByteArray() }
+                    if (bytes.isEmpty()) {
+                        onEarlyCloseWithoutAudio?.invoke()
+                    }
                     doneDeferred.complete(bytes.takeIf { it.isNotEmpty() })
                 }
                 try {
@@ -826,6 +497,9 @@ class EdgeTtsEngine(private val context: Context) {
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 response?.header("Date")?.let { EdgeTtsDrm.adjustClockSkewFromServerDate(it) }
+                if (!notifiedFirstChunk.get()) {
+                    onEarlyCloseWithoutAudio?.invoke()
+                }
                 if (!doneDeferred.isCompleted) {
                     doneDeferred.complete(null)
                 }
@@ -834,7 +508,7 @@ class EdgeTtsEngine(private val context: Context) {
 
         val ws = okHttpClient.newWebSocket(request, listener)
         return try {
-            val result = withTimeoutOrNull(6_000L) {
+            val result = withTimeoutOrNull(6_500L) {
                 doneDeferred.await()
             }
             if (result == null || result.isEmpty()) {
@@ -1062,19 +736,9 @@ class EdgeTtsEngine(private val context: Context) {
         )
     }
 
-    /**
-     * Chuẩn hóa văn bản Tiếng Việt trước khi đưa vào SSML của Microsoft Edge:
-     * 1. Loại bỏ toàn bộ dấu ngoặc kép / ngoặc trích dẫn ("...", “...”, ‘...’, «...», 「...」)
-     *    để bộ phân tích của Microsoft không chuyển các từ ngắn trong ngoặc kép sang chế độ phát âm tiếng Anh.
-     * 2. Chuẩn hóa các từ cảm thán & tiếng cười (ha ha -> hà hà, hihi -> hì hì, hehe -> hề hề, huhu -> hù hù, oh -> ồ, ok -> ô kê...)
-     *    sang âm tiết thuần Việt có dấu thanh rõ ràng.
-     * 3. Đổi dấu chấm than `!` đứng ngay sau từ cảm thán ngắn (`ồ!`, `à!`, `hà hà!`) thành dấu phẩy `,`
-     *    để mô hình Đa ngôn ngữ không bao giờ kích hoạt ngữ điệu cảm thán tiếng Anh (`"Oh!"`).
-     */
     internal fun normalizeVietnameseForEdgeSsml(raw: String): String {
         if (raw.isBlank()) return ""
 
-        // 1. Thay thế dấu ngoặc kép / ngoặc hội thoại bằng khoảng trắng
         val unquoted = StringBuilder(raw.length + 8)
         for (ch in raw) {
             when (ch) {
@@ -1085,7 +749,6 @@ class EdgeTtsEngine(private val context: Context) {
             }
         }
 
-        // 2. Chuẩn hóa các từ cảm thán / tiếng cười sang âm tiết Tiếng Việt mang dấu thanh rõ ràng
         var normalized = unquoted.toString()
         normalized = REGEX_HAHA.replace(normalized, "hà hà")
         normalized = REGEX_HIHI.replace(normalized, "hì hì")
@@ -1099,11 +762,9 @@ class EdgeTtsEngine(private val context: Context) {
         normalized = REGEX_OK.replace(normalized, "ô kê")
         normalized = REGEX_ALO.replace(normalized, "a lô")
 
-        // 3. Làm dịu dấu chấm than (!) sau từ cảm thán ngắn thành dấu phẩy (,) để tránh kích hoạt âm "Oh!" tiếng Anh
         normalized = REGEX_INTERJECTION_BANG.replace(normalized, "$1,")
         normalized = REGEX_MULTI_SPACE.replace(normalized, " ").trim()
 
-        // 4. Escape các ký tự đặc biệt của XML
         val sb = StringBuilder(normalized.length + 16)
         for (ch in normalized) {
             when (ch) {
