@@ -92,7 +92,7 @@ fun PasteScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "VieNeu-TTS v3 Nano (On-Device 24kHz) & Hệ thống",
+                            text = "Google Rõ Chữ • VieNeu v3 Turbo (48kHz • 25 giọng) • Piper • Edge",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )

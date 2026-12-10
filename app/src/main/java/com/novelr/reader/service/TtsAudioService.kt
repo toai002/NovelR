@@ -450,7 +450,7 @@ class TtsAudioService : Service() {
             TtsEngineType.GOOGLE_ONLINE -> "Google Rõ Chữ • Câu $displayIndex/$total"
             TtsEngineType.EDGE_ONLINE -> "Edge TTS • Câu $displayIndex/$total"
             TtsEngineType.PIPER_ON_DEVICE -> "Piper Rõ Chữ • Câu $displayIndex/$total"
-            TtsEngineType.VIENEU_ON_DEVICE -> "VieNeu AI • Câu $displayIndex/$total"
+            TtsEngineType.VIENEU_ON_DEVICE -> "VieNeu v3 Turbo 48kHz • Câu $displayIndex/$total"
             TtsEngineType.NATIVE_SYSTEM -> "Hệ thống • Câu $displayIndex/$total"
         }
 

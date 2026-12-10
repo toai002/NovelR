@@ -14,7 +14,7 @@ enum class TtsEngineType {
     GOOGLE_ONLINE,      // Google TTS Trực tiếp (Trong rõ từng chữ • Khử chói êm tai • Free 100%)
     EDGE_ONLINE,        // Microsoft Edge TTS Trực tiếp (Hoài My, Nam Minh + 6 giọng Đa Ngôn Ngữ)
     PIPER_ON_DEVICE,    // Piper VITS Offline (73 giọng đa dạng: 8 giọng HD rõ chữ + 65 giọng VIVOS, siêu nhanh ~100ms)
-    VIENEU_ON_DEVICE    // VieNeu-TTS v3 Nano AI chạy ONNX On-Device offline (Truyền cảm)
+    VIENEU_ON_DEVICE    // VieNeu-TTS v3 Turbo AI chạy ONNX INT8 On-Device offline (48kHz HD • 25 giọng 3 miền)
 }
 
 enum class VieNeuModelStatus {
@@ -68,7 +68,7 @@ data class TtsSettings(
     companion object {
         const val DEFAULT_SPEECH_RATE = 1.0f
         const val DEFAULT_PITCH = 1.0f
-        const val DEFAULT_VIENEU_VOICE = "duc_tri"
+        const val DEFAULT_VIENEU_VOICE = "ngoc_huyen"
         const val DEFAULT_PIPER_VOICE = "vais_default"
         const val DEFAULT_EDGE_VOICE = "en-US-AvaMultilingualNeural"
         const val DEFAULT_GOOGLE_VOICE = "google_vi_clear"

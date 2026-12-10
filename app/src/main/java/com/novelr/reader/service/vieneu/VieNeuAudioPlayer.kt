@@ -21,15 +21,19 @@ class VieNeuAudioPlayer(
 ) {
     companion object {
         private const val TAG = "VieNeuAudioPlayer"
-        private const val CHUNK_SIZE = 2048
+        private const val CHUNK_SIZE_24K = 2048
+        private const val CHUNK_SIZE_48K = 4096
     }
 
-    private val sampleRate = VieNeuConstants.SAMPLE_RATE
     private val channelConfig = AudioFormat.CHANNEL_OUT_MONO
     private val audioFormat = AudioFormat.ENCODING_PCM_16BIT
 
-    private val minBufferSize = AudioTrack.getMinBufferSize(sampleRate, channelConfig, audioFormat)
-        .coerceAtLeast(4096)
+    @Volatile
+    private var currentTrackSampleRate: Int = VieNeuConstants.SAMPLE_RATE
+
+    @Volatile
+    private var currentMinBufferSize: Int =
+        AudioTrack.getMinBufferSize(VieNeuConstants.SAMPLE_RATE, channelConfig, audioFormat).coerceAtLeast(4096)
 
     @Volatile
     private var audioTrack: AudioTrack? = null
@@ -40,13 +44,16 @@ class VieNeuAudioPlayer(
     private val sessionIdGenerator = AtomicLong(0L)
 
     init {
-        ensureAudioTrack()
+        ensureAudioTrack(VieNeuConstants.SAMPLE_RATE)
     }
 
     @Synchronized
-    private fun ensureAudioTrack(): AudioTrack? {
+    private fun ensureAudioTrack(targetSampleRate: Int = currentTrackSampleRate): AudioTrack? {
         val current = audioTrack
-        if (current != null && current.state == AudioTrack.STATE_INITIALIZED) {
+        if (current != null &&
+            current.state == AudioTrack.STATE_INITIALIZED &&
+            currentTrackSampleRate == targetSampleRate
+        ) {
             return current
         }
         try {
@@ -54,6 +61,9 @@ class VieNeuAudioPlayer(
         } catch (_: Exception) {}
 
         return try {
+            val minFloor = if (targetSampleRate >= 48000) 8192 else 4096
+            val minBuf = AudioTrack.getMinBufferSize(targetSampleRate, channelConfig, audioFormat)
+                .coerceAtLeast(minFloor)
             val builder = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -64,18 +74,22 @@ class VieNeuAudioPlayer(
                 .setAudioFormat(
                     AudioFormat.Builder()
                         .setEncoding(audioFormat)
-                        .setSampleRate(sampleRate)
+                        .setSampleRate(targetSampleRate)
                         .setChannelMask(channelConfig)
                         .build()
                 )
-                .setBufferSizeInBytes(minBufferSize * 2)
+                .setBufferSizeInBytes(minBuf * 2)
                 .setTransferMode(AudioTrack.MODE_STREAM)
             if (audioSessionId > 0) {
                 builder.setSessionId(audioSessionId)
             }
-            builder.build().also { audioTrack = it }
+            builder.build().also {
+                audioTrack = it
+                currentTrackSampleRate = targetSampleRate
+                currentMinBufferSize = minBuf
+            }
         } catch (e: Exception) {
-            Log.e(TAG, "Lỗi tạo AudioTrack: ${e.message}", e)
+            Log.e(TAG, "Lỗi tạo AudioTrack (${targetSampleRate}Hz): ${e.message}", e)
             null
         }
     }
@@ -83,10 +97,11 @@ class VieNeuAudioPlayer(
     fun isPausedMidSentence(): Boolean = isActiveSession.get() && isPaused.get()
 
     /**
-     * Phát một mảng PCM Audio đã có sẵn trong RAM cache.
+     * Phát một mảng PCM Audio đã có sẵn trong RAM cache (hỗ trợ cả 24kHz và 48kHz HD).
      */
     fun playPcm(
         pcmData: ShortArray,
+        sampleRate: Int = VieNeuConstants.SAMPLE_RATE,
         onStart: () -> Unit,
         onCompleted: () -> Unit
     ) {
@@ -99,16 +114,17 @@ class VieNeuAudioPlayer(
         val currentSessionId = sessionIdGenerator.incrementAndGet()
         isActiveSession.set(true)
         isPaused.set(false)
+        val chunkSize = if (sampleRate >= 48000) CHUNK_SIZE_48K else CHUNK_SIZE_24K
 
         playbackJob = scope.launch(Dispatchers.IO) {
-            val track = ensureAudioTrack() ?: return@launch
+            val track = ensureAudioTrack(sampleRate) ?: return@launch
             try {
                 track.play()
                 onStart()
 
-                val completedNormally = writePcmBuffer(track, pcmData, currentSessionId)
+                val completedNormally = writePcmBuffer(track, pcmData, currentSessionId, chunkSize)
                 if (completedNormally && isActive && sessionIdGenerator.get() == currentSessionId && !isPaused.get()) {
-                    val drainMs = (minBufferSize.toFloat() / (sampleRate * 2) * 1000).toLong()
+                    val drainMs = (currentMinBufferSize.toFloat() / (sampleRate * 2) * 1000).toLong()
                     delay(drainMs.coerceIn(40L, 160L))
                     if (isActive && sessionIdGenerator.get() == currentSessionId && !isPaused.get()) {
                         isActiveSession.set(false)
@@ -127,12 +143,13 @@ class VieNeuAudioPlayer(
     }
 
     /**
-     * Phát Streaming theo từng mệnh đề (Clause-Level Streaming) cho câu dài:
-     * Ngay khi mệnh đề đầu tiên được gửi vào [clauseChannel] (~0.5–0.8 giây), AudioTrack lập tức phát ra tiếng
-     * trong khi các mệnh đề sau của câu dài tiếp tục chảy vào channel mà không cần chờ hết cả câu.
+     * Phát Streaming theo từng mệnh đề / khung codec (hỗ trợ cả 24kHz và 48kHz HD):
+     * Ngay khi gói PCM đầu tiên được gửi vào [clauseChannel] (~0.4–0.7 giây), AudioTrack lập tức phát ra tiếng
+     * trong khi các phần sau của câu tiếp tục chảy vào channel mà không cần chờ hết cả câu.
      */
     fun playStreamingClauses(
         clauseChannel: ReceiveChannel<ShortArray>,
+        sampleRate: Int = VieNeuConstants.SAMPLE_RATE,
         onStart: () -> Unit,
         onCompleted: () -> Unit,
         onEmptyFallback: () -> Unit
@@ -142,9 +159,10 @@ class VieNeuAudioPlayer(
         val currentSessionId = sessionIdGenerator.incrementAndGet()
         isActiveSession.set(true)
         isPaused.set(false)
+        val chunkSize = if (sampleRate >= 48000) CHUNK_SIZE_48K else CHUNK_SIZE_24K
 
         playbackJob = scope.launch(Dispatchers.IO) {
-            val track = ensureAudioTrack() ?: run {
+            val track = ensureAudioTrack(sampleRate) ?: run {
                 onEmptyFallback()
                 return@launch
             }
@@ -165,7 +183,7 @@ class VieNeuAudioPlayer(
                         onStart()
                     }
 
-                    val finishedChunk = writePcmBuffer(track, clausePcm, currentSessionId)
+                    val finishedChunk = writePcmBuffer(track, clausePcm, currentSessionId, chunkSize)
                     if (!finishedChunk) {
                         allChunksWritten = false
                         break
@@ -181,7 +199,7 @@ class VieNeuAudioPlayer(
                 }
 
                 if (allChunksWritten && isActive && sessionIdGenerator.get() == currentSessionId && !isPaused.get()) {
-                    val drainMs = (minBufferSize.toFloat() / (sampleRate * 2) * 1000).toLong()
+                    val drainMs = (currentMinBufferSize.toFloat() / (sampleRate * 2) * 1000).toLong()
                     delay(drainMs.coerceIn(40L, 160L))
                     if (isActive && sessionIdGenerator.get() == currentSessionId && !isPaused.get()) {
                         isActiveSession.set(false)
@@ -203,7 +221,8 @@ class VieNeuAudioPlayer(
     private suspend fun writePcmBuffer(
         track: AudioTrack,
         pcmData: ShortArray,
-        currentSessionId: Long
+        currentSessionId: Long,
+        chunkSize: Int
     ): Boolean {
         var offset = 0
         while (offset < pcmData.size && sessionIdGenerator.get() == currentSessionId) {
@@ -219,7 +238,7 @@ class VieNeuAudioPlayer(
                 }
             }
 
-            val toWrite = minOf(CHUNK_SIZE, pcmData.size - offset)
+            val toWrite = minOf(chunkSize, pcmData.size - offset)
             val written = track.write(pcmData, offset, toWrite, AudioTrack.WRITE_BLOCKING)
             if (written > 0) {
                 offset += written

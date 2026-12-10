@@ -6,6 +6,7 @@ import com.novelr.reader.model.TtsEngineType
 import com.novelr.reader.model.TtsSettings
 import com.novelr.reader.service.edgetts.EdgeTtsConstants
 import com.novelr.reader.service.googletts.GoogleTtsConstants
+import com.novelr.reader.service.vieneu.VieNeuConstants
 import java.io.File
 
 object ReaderPreferences {
@@ -67,14 +68,16 @@ object ReaderPreferences {
         val rawGoogleVoice = prefs.getString(KEY_GOOGLE_VOICE, TtsSettings.DEFAULT_GOOGLE_VOICE)
             ?: TtsSettings.DEFAULT_GOOGLE_VOICE
 
+        val rawVieNeuVoice = prefs.getString(KEY_VIENEU_VOICE, TtsSettings.DEFAULT_VIENEU_VOICE)
+            ?: TtsSettings.DEFAULT_VIENEU_VOICE
+
         return TtsSettings(
             speechRate = prefs.getFloat(KEY_SPEECH_RATE, TtsSettings.DEFAULT_SPEECH_RATE).coerceIn(0.5f, 2.0f),
             pitch = prefs.getFloat(KEY_PITCH, TtsSettings.DEFAULT_PITCH).coerceIn(0.5f, 1.5f),
             enginePackage = prefs.getString(KEY_ENGINE_PKG, null),
             selectedSystemVoice = prefs.getString(KEY_SYSTEM_VOICE, null),
             engineType = engineType,
-            selectedVieNeuVoice = prefs.getString(KEY_VIENEU_VOICE, TtsSettings.DEFAULT_VIENEU_VOICE)
-                ?: TtsSettings.DEFAULT_VIENEU_VOICE,
+            selectedVieNeuVoice = VieNeuConstants.findById(rawVieNeuVoice).id,
             selectedPiperVoice = prefs.getString(KEY_PIPER_VOICE, TtsSettings.DEFAULT_PIPER_VOICE)
                 ?: TtsSettings.DEFAULT_PIPER_VOICE,
             selectedEdgeVoice = EdgeTtsConstants.findById(rawEdgeVoice).id,

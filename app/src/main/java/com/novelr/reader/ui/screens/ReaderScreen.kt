@@ -246,7 +246,7 @@ fun ReaderScreen(
     }
 
     val activeVoiceName = remember(uiState.settings.selectedVieNeuVoice) {
-        VieNeuConstants.PRESET_VOICES.find { it.id == uiState.settings.selectedVieNeuVoice }?.name ?: "Đức Trí"
+        VieNeuConstants.findById(uiState.settings.selectedVieNeuVoice).name
     }
 
     val activePiperVoiceName = remember(uiState.settings.selectedPiperVoice) {
@@ -361,7 +361,7 @@ fun ReaderScreen(
                                         tint = palette.accentColor
                                     )
                                     Text(
-                                        text = " VieNeu ($activeVoiceName • $rateText) • Câu ${uiState.currentIndex + 1}/${uiState.sentences.size} ($progressPercent%)",
+                                        text = " VieNeu 48kHz ($activeVoiceName • $rateText) • Câu ${uiState.currentIndex + 1}/${uiState.sentences.size} ($progressPercent%)",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.accentColor,
                                         maxLines = 1,
@@ -482,6 +482,7 @@ fun ReaderScreen(
                 onDecreaseFontSize = onDecreaseFontSize,
                 onReadingThemeChange = onReadingThemeChange,
                 onEngineTypeSelected = onEngineTypeSelected,
+                onVieNeuVoiceSelected = onVieNeuVoiceSelected,
                 onPiperVoiceSelected = onPiperVoiceSelected,
                 onEdgeVoiceSelected = onEdgeVoiceSelected,
                 onGoogleVoiceSelected = onGoogleVoiceSelected,
@@ -689,6 +690,7 @@ private fun AtReaderBottomConsole(
     onDecreaseFontSize: () -> Unit,
     onReadingThemeChange: (ReadingTheme) -> Unit,
     onEngineTypeSelected: (TtsEngineType) -> Unit,
+    onVieNeuVoiceSelected: (String) -> Unit,
     onPiperVoiceSelected: (String) -> Unit,
     onEdgeVoiceSelected: (String) -> Unit,
     onGoogleVoiceSelected: (String) -> Unit,
@@ -764,7 +766,7 @@ private fun AtReaderBottomConsole(
                             FilterChip(
                                 selected = isVieNeu,
                                 onClick = { onEngineTypeSelected(TtsEngineType.VIENEU_ON_DEVICE) },
-                                label = { Text("VieNeu AI", fontSize = 12.sp) }
+                                label = { Text("VieNeu 48kHz (25 giọng)", fontSize = 12.sp) }
                             )
                             FilterChip(
                                 selected = settings.warmVoiceFilter,
@@ -870,6 +872,31 @@ private fun AtReaderBottomConsole(
                                     selected = settings.selectedPiperVoice == vid,
                                     onClick = { onPiperVoiceSelected(vid) },
                                     label = { Text(label, fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                    }
+
+                    // Nếu đang chọn VieNeu v3 Turbo (25 giọng 48kHz HD), hiển thị thanh chọn nhanh 25 giọng ngay trong khay
+                    if (isVieNeu) {
+                        val resolvedVieNeuId = VieNeuConstants.resolveVoiceId(settings.selectedVieNeuVoice)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                        ) {
+                            VieNeuConstants.PRESET_VOICES.forEach { profile ->
+                                val chipLabel = if (profile.gender.startsWith("⭐")) {
+                                    "⭐ ${profile.name}"
+                                } else {
+                                    profile.name
+                                }
+                                FilterChip(
+                                    selected = resolvedVieNeuId == profile.id,
+                                    onClick = { onVieNeuVoiceSelected(profile.id) },
+                                    label = { Text(chipLabel, fontSize = 11.sp) }
                                 )
                             }
                         }

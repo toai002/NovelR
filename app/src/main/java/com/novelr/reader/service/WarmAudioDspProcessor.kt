@@ -73,10 +73,7 @@ class WarmAudioDspProcessor(
         }
 
         /**
-         * Xử lý PCM 24kHz theo chuẩn **Trong Rõ Thuần Túy (Pure Clear Broadcast)**:
-         * - Cắt ù trầm < 105Hz + giảm nhẹ vùng ồm 220Hz (-1.2 dB) để tiếng không bị đục.
-         * - Đẩy sáng vùng rõ chữ 2.850 Hz (+2.2 dB) giúp từng âm tiết đanh gọn, nghe rõ ngay cả ở âm lượng nhỏ.
-         * - Giữ nguyên dải cao trong trẻo, chỉ giới hạn đỉnh mềm chống chói gắt khi vượt ngưỡng lớn.
+         * Xử lý PCM 24kHz theo chuẩn **Trong Rõ Thuần Túy (Pure Clear Broadcast)**.
          */
         fun processPcm24kHz(
             wav: FloatArray,
@@ -87,6 +84,34 @@ class WarmAudioDspProcessor(
             leadInSamples: Int,
             totalLength: Int,
             warmEnabled: Boolean
+        ): ShortArray = processPcm(
+            wav = wav,
+            startIdx = startIdx,
+            voiceLength = voiceLength,
+            fadeInSamples = fadeInSamples,
+            fadeOutSamples = fadeOutSamples,
+            leadInSamples = leadInSamples,
+            totalLength = totalLength,
+            warmEnabled = warmEnabled,
+            sampleRate = 24000
+        )
+
+        /**
+         * Xử lý PCM đa tần số (24kHz & 48kHz HD cho VieNeu v3 Turbo) theo chuẩn **Trong Rõ Thuần Túy**:
+         * - Cắt ù trầm < 105Hz + giảm nhẹ vùng ồm 220Hz (-1.2 dB) để tiếng không bị đục.
+         * - Đẩy sáng vùng rõ chữ 2.850 Hz (+2.2 dB) giúp từng âm tiết đanh gọn, nghe rõ ngay cả ở âm lượng nhỏ.
+         * - Giữ nguyên dải cao trong trẻo (lên tới 24kHz Nyquist trên bản 48kHz HD), chỉ giới hạn đỉnh mềm chống chói gắt.
+         */
+        fun processPcm(
+            wav: FloatArray,
+            startIdx: Int,
+            voiceLength: Int,
+            fadeInSamples: Int,
+            fadeOutSamples: Int,
+            leadInSamples: Int,
+            totalLength: Int,
+            warmEnabled: Boolean,
+            sampleRate: Int = 24000
         ): ShortArray {
             val pcm = ShortArray(totalLength)
             if (voiceLength <= 0) return pcm
@@ -100,21 +125,27 @@ class WarmAudioDspProcessor(
                 return pcm
             }
 
-            val sr = 24000.0
+            val sr = sampleRate.coerceAtLeast(8000).toDouble()
+            val rateScale = 24000.0 / sr
+
             // 1. Giảm nhẹ vùng tần số gây ồm/đục giọng (220 Hz, -1.2 dB)
             val antiMudFilter = BiquadFilter(sr = sr, f0 = 220.0, q = 1.0, dbGain = -1.2)
             // 2. Đẩy sáng vùng rõ chữ & phụ âm Tiếng Việt (2850 Hz, +2.2 dB)
             val clarityFilter = BiquadFilter(sr = sr, f0 = 2850.0, q = 1.05, dbGain = 2.2)
 
-            // Bộ lọc High-Pass bậc 1 ở 105 Hz khử ù nền (R = exp(-2*pi*105/24000) ≈ 0.9729f)
-            val hpR = 0.9729f
+            // Bộ lọc High-Pass bậc 1 đúng tần số cắt 105 Hz ở cả 24kHz và 48kHz
+            val hpR = kotlin.math.exp(-2.0 * PI * 105.0 / sr).toFloat()
             var hpPrevIn = 0f
             var hpPrevOut = 0f
 
-            // Bảo vệ gai âm xuýt quá lớn (> 0.145f) mà không làm mờ âm thanh thông thường
+            // Bảo vệ gai âm xuýt quá lớn (> 0.145f) giữ đúng hằng số thời gian vật lý theo tần số lấy mẫu
             var lpState = 0f
             var hfEnvelope = 0f
-            val lpCoeff = 0.32f
+            val lpCoeff = 0.32.pow(rateScale).toFloat()
+            val envAttack = 0.75.pow(rateScale).toFloat()
+            val envAttackComp = 1f - envAttack
+            val envRelease = 0.98.pow(rateScale).toFloat()
+            val envReleaseComp = 1f - envRelease
             val sibilanceThreshold = 0.145f
 
             for (i in 0 until voiceLength) {
@@ -135,9 +166,9 @@ class WarmAudioDspProcessor(
 
                 val absHigh = abs(highBand)
                 hfEnvelope = if (absHigh > hfEnvelope) {
-                    0.75f * hfEnvelope + 0.25f * absHigh
+                    envAttack * hfEnvelope + envAttackComp * absHigh
                 } else {
-                    0.98f * hfEnvelope + 0.02f * absHigh
+                    envRelease * hfEnvelope + envReleaseComp * absHigh
                 }
 
                 val hfGain = if (hfEnvelope > sibilanceThreshold) {

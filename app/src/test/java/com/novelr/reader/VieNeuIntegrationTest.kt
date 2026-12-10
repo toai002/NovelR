@@ -6,6 +6,7 @@ import com.novelr.reader.model.ReadingTheme
 import com.novelr.reader.model.TtsEngineType
 import com.novelr.reader.model.TtsSettings
 import com.novelr.reader.model.VieNeuModelStatus
+import com.novelr.reader.service.WarmAudioDspProcessor
 import com.novelr.reader.service.vieneu.VieNeuConstants
 import com.novelr.reader.service.vieneu.VieNeuEngine
 import com.novelr.reader.util.TxtFileLoader
@@ -18,27 +19,60 @@ import org.junit.Test
 class VieNeuIntegrationTest {
 
     @Test
-    fun `VieNeuConstants should define valid v3 Nano preset voices and 24kHz sample rate`() {
+    fun `VieNeuConstants should define all 25 v3 Turbo preset voices and 48kHz HD sample rate`() {
         assertEquals(24000, VieNeuConstants.SAMPLE_RATE)
-        assertEquals(6, VieNeuConstants.PRESET_VOICES.size)
+        assertEquals(48000, VieNeuConstants.TURBO_SAMPLE_RATE)
+        assertEquals(3840, VieNeuConstants.CODEC_SAMPLES_PER_FRAME)
+        assertEquals(25, VieNeuConstants.PRESET_VOICES.size)
+
+        val ngocHuyen = VieNeuConstants.PRESET_VOICES.find { it.id == "ngoc_huyen" }
+        assertNotNull(ngocHuyen)
+        assertEquals("Ngọc Huyền", ngocHuyen?.name)
+
+        val haiDang = VieNeuConstants.PRESET_VOICES.find { it.id == "hai_dang" }
+        assertNotNull(haiDang)
+        assertEquals("Hải Đăng", haiDang?.name)
 
         val ducTri = VieNeuConstants.PRESET_VOICES.find { it.id == "duc_tri" }
         assertNotNull(ducTri)
         assertEquals("Đức Trí", ducTri?.name)
 
-        val myDuyen = VieNeuConstants.PRESET_VOICES.find { it.id == "my_duyen" }
-        assertNotNull(myDuyen)
-        assertEquals("Mỹ Duyên", myDuyen?.name)
+        // Tương thích ngược các ID giọng Nano cũ
+        assertEquals("ngoc_huyen", VieNeuConstants.resolveVoiceId("ai_han"))
+        assertEquals("mai_anh", VieNeuConstants.resolveVoiceId("linh_dan"))
+        assertEquals("hai_dang", VieNeuConstants.resolveVoiceId("quoc_bao"))
 
-        assertEquals(4, VieNeuEngine.MODEL_SPECS.size)
-        assertTrue(VieNeuEngine.TOTAL_EXPECTED_BYTES > 250_000_000L)
+        assertEquals(7, VieNeuEngine.MODEL_SPECS.size)
+        assertTrue(VieNeuEngine.TOTAL_EXPECTED_BYTES > 190_000_000L)
+        assertTrue(VieNeuEngine.MODEL_SPECS.all { it.url.startsWith("https://huggingface.co/") })
+    }
+
+    @Test
+    fun `WarmAudioDspProcessor should process 48kHz HD PCM without distortion`() {
+        val sr = 48000
+        val wav = FloatArray(4800) { idx ->
+            (0.35 * kotlin.math.sin(2.0 * Math.PI * 440.0 * idx / sr)).toFloat()
+        }
+        val pcm = WarmAudioDspProcessor.processPcm(
+            wav = wav,
+            startIdx = 0,
+            voiceLength = wav.size,
+            fadeInSamples = 480,
+            fadeOutSamples = 960,
+            leadInSamples = 240,
+            totalLength = 240 + wav.size + 480,
+            warmEnabled = true,
+            sampleRate = sr
+        )
+        assertEquals(240 + wav.size + 480, pcm.size)
+        assertTrue(pcm.any { it.toInt() != 0 })
     }
 
     @Test
     fun `TtsSettings should support pause customization, background playback and reset to default`() {
         val defaultSettings = TtsSettings()
         assertEquals(TtsEngineType.NATIVE_SYSTEM, defaultSettings.engineType)
-        assertEquals("duc_tri", defaultSettings.selectedVieNeuVoice)
+        assertEquals("ngoc_huyen", defaultSettings.selectedVieNeuVoice)
         assertEquals(550, defaultSettings.sentencePauseMs)
         assertEquals(240, defaultSettings.clausePauseMs)
         assertTrue(defaultSettings.backgroundPlayback)
@@ -46,7 +80,7 @@ class VieNeuIntegrationTest {
 
         val customizedSettings = defaultSettings.copy(
             engineType = TtsEngineType.VIENEU_ON_DEVICE,
-            selectedVieNeuVoice = "my_duyen",
+            selectedVieNeuVoice = "hai_dang",
             lookaheadBufferSize = 4,
             speechRate = 1.4f,
             pitch = 1.15f,
@@ -56,7 +90,7 @@ class VieNeuIntegrationTest {
 
         val resetSettings = customizedSettings.resetVoiceToDefault()
         assertEquals(TtsEngineType.VIENEU_ON_DEVICE, resetSettings.engineType)
-        assertEquals("duc_tri", resetSettings.selectedVieNeuVoice)
+        assertEquals("ngoc_huyen", resetSettings.selectedVieNeuVoice)
         assertEquals(1.0f, resetSettings.speechRate, 0.001f)
         assertEquals(1.0f, resetSettings.pitch, 0.001f)
         assertEquals(550, resetSettings.sentencePauseMs)

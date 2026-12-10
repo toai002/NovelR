@@ -17,6 +17,7 @@ import com.novelr.reader.service.edgetts.EdgeTtsEngine
 import com.novelr.reader.service.googletts.GoogleTtsEngine
 import com.novelr.reader.service.piper.PiperEngine
 import com.novelr.reader.service.vieneu.VieNeuAudioPlayer
+import com.novelr.reader.service.vieneu.VieNeuConstants
 import com.novelr.reader.service.vieneu.VieNeuEngine
 import com.novelr.reader.service.vieneu.VieNeuPreBufferQueue
 import com.novelr.reader.util.ReaderParagraph
@@ -552,11 +553,17 @@ class TtsManager(
 
     private fun speakWithOnDeviceNeural(index: Int) {
         vieneuSynthesisJob?.cancel()
-        // Các bộ máy 24kHz (Edge TTS, Piper, VieNeu) đã xử lý EQ phòng thu 3 dải tần trực tiếp trên PCM,
-        // tắt bộ lọc phần cứng trùng lặp trên AudioSession để giữ trọn độ trong trẻo của dải tần cao (3.5kHz-12kHz).
+        // Các bộ máy 24kHz & 48kHz HD đã xử lý EQ phòng thu trực tiếp trên PCM,
+        // tắt bộ lọc phần cứng trùng lặp trên AudioSession để giữ trọn độ trong trẻo của dải tần cao.
         warmAudioDsp.setEnabled(false)
         val list = _sentences.value
         if (index !in list.indices) return
+
+        val targetSampleRate = if (_settings.value.engineType == TtsEngineType.VIENEU_ON_DEVICE) {
+            VieNeuConstants.TURBO_SAMPLE_RATE
+        } else {
+            VieNeuConstants.SAMPLE_RATE
+        }
 
         val onSentenceFinished: () -> Unit = {
             scope.launch {
@@ -582,6 +589,7 @@ class TtsManager(
         if (cachedPcm != null && cachedPcm.isNotEmpty()) {
             vieneuAudioPlayer.playPcm(
                 pcmData = cachedPcm,
+                sampleRate = targetSampleRate,
                 onStart = {
                     scope.launch { _playbackStatus.value = PlaybackStatus.PLAYING }
                 },
@@ -590,10 +598,11 @@ class TtsManager(
             return
         }
 
-        // 2. Clause-Level Streaming
+        // 2. Clause / Sub-Frame Streaming (24kHz hoặc 48kHz HD)
         val clauseChannel = Channel<ShortArray>(Channel.UNLIMITED)
         vieneuAudioPlayer.playStreamingClauses(
             clauseChannel = clauseChannel,
+            sampleRate = targetSampleRate,
             onStart = {
                 scope.launch { _playbackStatus.value = PlaybackStatus.PLAYING }
             },

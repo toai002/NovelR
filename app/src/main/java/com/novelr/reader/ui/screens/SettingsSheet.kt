@@ -821,6 +821,10 @@ fun SettingsSheet(
                 }
 
                 TtsEngineType.VIENEU_ON_DEVICE -> {
+                    val resolvedVieNeuId = remember(settings.selectedVieNeuVoice) {
+                        VieNeuConstants.resolveVoiceId(settings.selectedVieNeuVoice)
+                    }
+
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.cardColors(
@@ -837,7 +841,7 @@ fun SettingsSheet(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "VieNeu-TTS v3 Nano (ONNX 24kHz)",
+                                    text = "VieNeu-TTS v3 Turbo (48kHz HD • ONNX INT8)",
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.SemiBold
                                 )
@@ -858,7 +862,7 @@ fun SettingsSheet(
                                                     modifier = Modifier.size(13.dp)
                                                 )
                                                 Text(
-                                                    text = " Sẵn sàng",
+                                                    text = " Sẵn sàng 48kHz HD",
                                                     color = Color(0xFF2E7D32),
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.Bold
@@ -867,9 +871,9 @@ fun SettingsSheet(
                                         }
                                     }
                                     VieNeuModelStatus.DOWNLOADING -> {
-                                        val downloadedMb = (downloadProgress * 256).toInt()
+                                        val downloadedMb = (downloadProgress * 200).toInt()
                                         Text(
-                                            text = "$downloadedMb/256 MB (${(downloadProgress * 100).toInt()}%)",
+                                            text = "$downloadedMb/200 MB (${(downloadProgress * 100).toInt()}%)",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary,
                                             fontWeight = FontWeight.Bold
@@ -889,7 +893,7 @@ fun SettingsSheet(
 
                             if (vieneuStatus == VieNeuModelStatus.NOT_DOWNLOADED || vieneuStatus == VieNeuModelStatus.ERROR) {
                                 Text(
-                                    text = "Tải gói 4 mô hình ONNX thật (~256MB) một lần duy nhất để đọc truyền cảm offline. Trong lúc tải, app vẫn đọc bình thường bằng giọng hệ thống.",
+                                    text = "Tải gói VieNeu-TTS v3 Turbo INT8 + MOSS 48kHz Streaming Codec (~200MB, nhẹ hơn 22% so với bản Nano 256MB cũ) một lần duy nhất để đọc offline trọn bộ 25 giọng 3 miền chuẩn 48kHz HD.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.outline
                                 )
@@ -899,8 +903,8 @@ fun SettingsSheet(
                                 ) {
                                     Icon(Icons.Default.CloudDownload, contentDescription = null)
                                     Text(
-                                        if (vieneuStatus == VieNeuModelStatus.ERROR) " Tải Tiếp Gói Giọng AI (~256MB)"
-                                        else " Tải Gói Giọng Đọc AI (~256MB)"
+                                        if (vieneuStatus == VieNeuModelStatus.ERROR) " Tải Tiếp VieNeu v3 Turbo 48kHz (~200MB)"
+                                        else " Tải Gói VieNeu v3 Turbo 48kHz (~200MB)"
                                     )
                                 }
                             } else if (vieneuStatus == VieNeuModelStatus.DOWNLOADING) {
@@ -908,11 +912,17 @@ fun SettingsSheet(
                                     progress = { downloadProgress },
                                     modifier = Modifier.fillMaxWidth()
                                 )
+                            } else {
+                                Text(
+                                    text = "Chuẩn 48.000 Hz HD • Streaming 25-frame MOSS Codec • Tự xả sạch RAM (0 MB) khi chuyển sang Google/Edge/Piper.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
                             }
                         }
                     }
 
-                    // Lưới 2 cột × 3 hàng cho 6 giọng đọc nhân vật VieNeu
+                    // Lưới 2 cột cho trọn bộ 25 giọng đọc nhân vật VieNeu-TTS v3 Turbo (10 giọng ⭐ Đề xuất xếp đầu)
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -920,12 +930,12 @@ fun SettingsSheet(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Giọng đọc nhân vật (6 giọng AI truyền cảm)",
+                                text = "Chọn giọng v3 Turbo (25 giọng 3 miền • 48kHz)",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = "Mặc định: Đức Trí",
+                                text = "Mặc định: Ngọc Huyền",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.outline
                             )
@@ -938,7 +948,7 @@ fun SettingsSheet(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 rowVoices.forEach { voice ->
-                                    val isSelected = voice.id == settings.selectedVieNeuVoice
+                                    val isSelected = voice.id == resolvedVieNeuId
                                     OutlinedCard(
                                         modifier = Modifier
                                             .weight(1f)
@@ -997,6 +1007,9 @@ fun SettingsSheet(
                                             )
                                         }
                                     }
+                                }
+                                if (rowVoices.size == 1) {
+                                    Spacer(modifier = Modifier.weight(1f))
                                 }
                             }
                         }
