@@ -12,13 +12,12 @@ import kotlin.math.sin
 import kotlin.math.tanh
 
 /**
- * Bộ xử lý âm thanh chuẩn Phòng thu Sách nói (Studio Audiobook Mastering DSP & Dynamic De-Esser):
- * - Giữ nguyên 100% cao độ (Pitch = 100% nguyên bản) và độ mở dải tần cao (Air band 8kHz–12kHz).
- * - Tái tạo chất âm dày ấm, trong trẻo bằng chuỗi Biquad Studio 3 dải tần:
- *   1. **Low-Mid Warmth Boost (165 Hz, +1.8 dB)**: Tăng độ dày và độ ấm lồng ngực (chest resonance).
- *   2. **Vocal Presence & Clarity (2.650 Hz, +1.4 dB)**: Tăng độ rõ chữ và độ sắc nét của thanh điệu Tiếng Việt.
- *   3. **Dynamic Split-Band De-Esser (4.800 Hz)**: Chỉ làm mềm khi có gai âm xuýt mạnh (s, x, ch, tr),
- *      giữ nguyên 100% độ sáng trong trẻo (unity gain 1.0f) ở các âm tiết bình thường.
+ * Bộ xử lý âm thanh **Làm Trong & Rõ Chữ HD (Crystal Clear Articulation DSP)**:
+ * - Loại bỏ hoàn toàn hiện tượng đục tiếng, ồm tiếng (muddy bass) và mờ phụ âm:
+ *   1. **High-Pass Anti-Mud Filter (105 Hz)**: Cắt sạch âm ù tần số thấp (< 105 Hz) để tiếng gọn, sạch và tách bạch.
+ *   2. **Consonant & Tone Clarity Boost (2.850 Hz, +2.2 dB)**: Tăng độ sắc nét của phụ âm đầu và dấu thanh Tiếng Việt.
+ *   3. **Air & Crispness Preservation (3.8 kHz – 12 kHz = 100% nguyên bản)**: Giữ trọn độ trong vắt tự nhiên,
+ *      chỉ kẹp bảo vệ mềm (Soft-Knee Guard) ở những gai âm quá gắt vượt ngưỡng cao để không bị rè loa.
  */
 class WarmAudioDspProcessor(
     private val audioSessionId: Int
@@ -74,9 +73,10 @@ class WarmAudioDspProcessor(
         }
 
         /**
-         * Xử lý PCM 24kHz với chuỗi Studio Mastering EQ (165Hz Warmth + 2.65kHz Clarity + 4.8kHz Dynamic De-Esser):
-         * - Không làm đục dải tần cao (giữ nguyên hfGain = 1.0f khi không có âm xuýt gắt).
-         * - Nâng biên độ chuẩn đầu ra lên 32000f kèm Soft-Knee Mastering Limiter giúp âm thanh to, rõ, tròn tiếng.
+         * Xử lý PCM 24kHz theo chuẩn **Trong Rõ Thuần Túy (Pure Clear Broadcast)**:
+         * - Cắt ù trầm < 105Hz + giảm nhẹ vùng ồm 220Hz (-1.2 dB) để tiếng không bị đục.
+         * - Đẩy sáng vùng rõ chữ 2.850 Hz (+2.2 dB) giúp từng âm tiết đanh gọn, nghe rõ ngay cả ở âm lượng nhỏ.
+         * - Giữ nguyên dải cao trong trẻo, chỉ giới hạn đỉnh mềm chống chói gắt khi vượt ngưỡng lớn.
          */
         fun processPcm24kHz(
             wav: FloatArray,
@@ -101,28 +101,34 @@ class WarmAudioDspProcessor(
             }
 
             val sr = 24000.0
-            // 1. Tăng độ trầm ấm lồng ngực (165 Hz, +1.8 dB)
-            val warmthFilter = BiquadFilter(sr = sr, f0 = 165.0, q = 0.85, dbGain = 1.8)
-            // 2. Tăng độ rõ chữ & độ nét nguyên âm Tiếng Việt (2650 Hz, +1.4 dB)
-            val clarityFilter = BiquadFilter(sr = sr, f0 = 2650.0, q = 1.10, dbGain = 1.4)
-            // 3. Làm dịu nhẹ đỉnh cộng hưởng gắt của loa điện thoại (4800 Hz, -1.8 dB)
-            val harshNotchFilter = BiquadFilter(sr = sr, f0 = 4800.0, q = 1.40, dbGain = -1.8)
+            // 1. Giảm nhẹ vùng tần số gây ồm/đục giọng (220 Hz, -1.2 dB)
+            val antiMudFilter = BiquadFilter(sr = sr, f0 = 220.0, q = 1.0, dbGain = -1.2)
+            // 2. Đẩy sáng vùng rõ chữ & phụ âm Tiếng Việt (2850 Hz, +2.2 dB)
+            val clarityFilter = BiquadFilter(sr = sr, f0 = 2850.0, q = 1.05, dbGain = 2.2)
 
-            // Bộ tách tần ở 3800 Hz để chỉ nén động khi âm gió (s, x, ch) vượt ngưỡng cao
+            // Bộ lọc High-Pass bậc 1 ở 105 Hz khử ù nền (R = exp(-2*pi*105/24000) ≈ 0.9729f)
+            val hpR = 0.9729f
+            var hpPrevIn = 0f
+            var hpPrevOut = 0f
+
+            // Bảo vệ gai âm xuýt quá lớn (> 0.145f) mà không làm mờ âm thanh thông thường
             var lpState = 0f
             var hfEnvelope = 0f
-            val lpCoeff = 0.37f
-            val sibilanceThreshold = 0.11f
+            val lpCoeff = 0.32f
+            val sibilanceThreshold = 0.145f
 
             for (i in 0 until voiceLength) {
                 val raw = wav[startIdx + i]
 
-                // Chuỗi 3 bộ lọc Biquad chuẩn phòng thu
-                val s1 = warmthFilter.process(raw)
-                val s2 = clarityFilter.process(s1)
-                val eqSample = harshNotchFilter.process(s2)
+                // High-pass 105 Hz khử ù
+                val hpOut = raw - hpPrevIn + hpR * hpPrevOut
+                hpPrevIn = raw
+                hpPrevOut = hpOut
 
-                // Tách dải giọng chính (< 3.8 kHz) và dải tần cao (3.8 kHz – 12 kHz)
+                // Chuỗi EQ Làm Trong & Rõ Chữ
+                val cleanMid = antiMudFilter.process(hpOut)
+                val eqSample = clarityFilter.process(cleanMid)
+
                 lpState = lpCoeff * lpState + (1f - lpCoeff) * eqSample
                 val lowMidBand = lpState
                 val highBand = eqSample - lowMidBand
@@ -134,17 +140,15 @@ class WarmAudioDspProcessor(
                     0.98f * hfEnvelope + 0.02f * absHigh
                 }
 
-                // Giữ nguyên 100% dải tần cao (1.0f) để âm thanh sáng rõ; chỉ nén nhẹ khi vượt ngưỡng âm xuýt
                 val hfGain = if (hfEnvelope > sibilanceThreshold) {
                     val excess = hfEnvelope - sibilanceThreshold
-                    (sibilanceThreshold + excess * 0.45f) / hfEnvelope
+                    (sibilanceThreshold + excess * 0.55f) / hfEnvelope
                 } else {
                     1.0f
                 }
 
                 var sample = lowMidBand + highBand * hfGain
 
-                // Soft-knee studio limiter ở ngưỡng > 0.88 để âm lượng dày và không bao giờ vỡ tiếng
                 val absVal = abs(sample)
                 if (absVal > 0.88f) {
                     val sign = if (sample >= 0f) 1f else -1f
@@ -153,7 +157,7 @@ class WarmAudioDspProcessor(
                 }
 
                 sample = applyFadeEnvelope(sample, i, voiceLength, fadeInSamples, fadeOutSamples)
-                pcm[leadInSamples + i] = (sample * 32200f).toInt().coerceIn(-32768, 32767).toShort()
+                pcm[leadInSamples + i] = (sample * 32400f).toInt().coerceIn(-32768, 32767).toShort()
             }
 
             return pcm
@@ -184,11 +188,6 @@ class WarmAudioDspProcessor(
     private var dynamicsProcessing: DynamicsProcessing? = null
     private var equalizer: Equalizer? = null
 
-    /**
-     * Kích hoạt bộ lọc phần cứng trên AudioSession dành riêng cho Giọng Hệ Thống (Native Android TTS).
-     * Khi chạy các bộ máy AI 24kHz (Edge TTS, Piper, VieNeu) vốn đã xử lý qua [processPcm24kHz],
-     * tắt bộ lọc phần cứng trùng lặp để giữ trọn độ trong trẻo của dải tần cao (3.5kHz – 12kHz).
-     */
     fun setEnabled(enabled: Boolean) {
         if (audioSessionId <= 0) return
 
@@ -224,14 +223,14 @@ class WarmAudioDspProcessor(
 
             val dp = DynamicsProcessing(0, audioSessionId, cfg)
 
-            // Cấu hình 5 dải tần số cân bằng ấm & sáng rõ:
-            // Band 0 (0 - 250 Hz): +1.6 dB (Tăng độ ấm trầm)
-            // Band 1 (250 - 1500 Hz): +0.4 dB (Giọng chính dày dặn)
-            // Band 2 (1500 - 3400 Hz): +1.0 dB (Tăng độ rõ chữ, sắc nét)
-            // Band 3 (3400 - 6500 Hz): -1.8 dB + De-Esser động (Làm mượt âm gắt)
-            // Band 4 (6500 - 12000 Hz): +0.5 dB (Giữ độ thoáng sáng Air band)
-            val cutoffs = floatArrayOf(250f, 1500f, 3400f, 6500f, 12000f)
-            val eqGains = floatArrayOf(1.6f, 0.4f, 1.0f, -1.8f, 0.5f)
+            // EQ Làm Trong & Rõ Chữ cho cả Giọng Hệ Thống Android:
+            // Band 0 (0 - 220 Hz): -1.2 dB (Khử ồm đục)
+            // Band 1 (220 - 1500 Hz): +0.4 dB (Giữ thân giọng rõ ràng)
+            // Band 2 (1500 - 3600 Hz): +2.0 dB (Tăng độ nét phụ âm & dấu thanh)
+            // Band 3 (3600 - 6800 Hz): 0.0 dB + Bảo vệ đỉnh gắt (Giữ độ trong sáng nhưng không chói)
+            // Band 4 (6800 - 12000 Hz): +0.8 dB (Độ thoáng trong trẻo)
+            val cutoffs = floatArrayOf(220f, 1500f, 3600f, 6800f, 12000f)
+            val eqGains = floatArrayOf(-1.2f, 0.4f, 2.0f, 0.0f, 0.8f)
 
             val preEq = dp.getPreEqByChannelIndex(0)
             preEq.isEnabled = true
@@ -252,9 +251,9 @@ class WarmAudioDspProcessor(
                 band.cutoffFrequency = cutoffs[i]
                 if (i == 3) {
                     band.attackTime = 3.0f
-                    band.releaseTime = 65.0f
-                    band.ratio = 2.8f
-                    band.threshold = -20.0f
+                    band.releaseTime = 60.0f
+                    band.ratio = 2.4f
+                    band.threshold = -17.0f
                     band.kneeWidth = 6.0f
                     band.postGain = 0.0f
                 } else {
@@ -274,7 +273,7 @@ class WarmAudioDspProcessor(
             limiter.attackTime = 2.0f
             limiter.releaseTime = 50.0f
             limiter.ratio = 6.0f
-            limiter.threshold = -1.5f
+            limiter.threshold = -1.2f
             limiter.postGain = 0.0f
             dp.setLimiterAllChannelsTo(limiter)
 
@@ -296,9 +295,9 @@ class WarmAudioDspProcessor(
                 val bandIdx = b.toShort()
                 val centerFreqHz = eq.getCenterFreq(bandIdx) / 1000
                 val targetMb = when {
-                    centerFreqHz in 120..300 -> 150
-                    centerFreqHz in 2000..3400 -> 100
-                    centerFreqHz in 3500..6500 -> -180
+                    centerFreqHz < 230 -> -100
+                    centerFreqHz in 1800..3800 -> 200
+                    centerFreqHz > 7000 -> 80
                     else -> 0
                 }.coerceIn(minLevel, maxLevel).toShort()
                 eq.setBandLevel(bandIdx, targetMb)

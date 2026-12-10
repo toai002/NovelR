@@ -133,11 +133,10 @@ class GoogleTtsEngine(private val context: Context) {
             pitchedWav
         }
 
-        // 2. Làm dịu dải tần 3.9kHz đặc trưng của giọng Google để tiếng vừa trong vắt vừa êm tai tuyệt đối
-        val silkyWav = softenGoogleBrightness24k(speedAdjustedWav)
-
+        // Giữ nguyên 100% độ trong vắt nguyên bản của dải cao (không cắt mờ 3.9kHz),
+        // chuyển thẳng sang bộ xử lý Làm Trong & Rõ Chữ 24kHz
         val pauseMs = (sentencePauseMs / userSpeed).roundToInt().coerceIn(140, 1500)
-        postProcessWaveform24k(silkyWav, pauseMs, warmVoiceFilter)
+        postProcessWaveform24k(speedAdjustedWav, pauseMs, warmVoiceFilter)
     }
 
     suspend fun synthesizeStreaming(

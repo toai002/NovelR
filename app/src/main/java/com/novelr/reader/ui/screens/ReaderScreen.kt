@@ -777,7 +777,7 @@ private fun AtReaderBottomConsole(
                                             modifier = Modifier.size(13.dp)
                                         )
                                         Spacer(modifier = Modifier.width(3.dp))
-                                        Text("Chống chói", fontSize = 12.sp)
+                                        Text("Trong Rõ HD", fontSize = 12.sp)
                                     }
                                 }
                             )

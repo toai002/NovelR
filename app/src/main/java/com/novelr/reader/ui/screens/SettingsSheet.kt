@@ -249,12 +249,12 @@ fun SettingsSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Chống chói tai DSP (Dynamic De-Esser)",
+                                text = "Làm Trong & Rõ Chữ HD (Crystal Clear DSP)",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Giữ nguyên 100% cao độ (Pitch) tự nhiên; chỉ lọc bỏ gai âm xuýt & cộng hưởng chói ở dải 3.4kHz–7.5kHz bằng Biquad Notch + Multi-band EQ.",
+                                text = "Cắt ù đục âm trầm (< 105Hz) và đẩy nét dải rõ chữ 2.85kHz (+2.2dB) giúp giọng trong vắt, đanh gọn từng âm tiết mà không bị chói gắt.",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
