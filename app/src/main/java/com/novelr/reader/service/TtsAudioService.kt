@@ -66,6 +66,68 @@ class TtsAudioService : Service() {
     private var resumeOnFocusGain = false
     private var isHeadsetReceiverRegistered = false
 
+    private class BookTimeline(
+        val sentencesRef: List<String>,
+        val speechRate: Float,
+        val sentencePauseMs: Int
+    ) {
+        val startOffsetsMs: LongArray
+        val totalDurationMs: Long
+
+        init {
+            val n = sentencesRef.size
+            startOffsetsMs = LongArray(n)
+            val safeRate = speechRate.coerceIn(0.5f, 2.0f)
+            val pauseAdjusted = (sentencePauseMs / safeRate).toLong().coerceIn(140L, 1500L)
+            var acc = 0L
+            for (i in 0 until n) {
+                startOffsetsMs[i] = acc
+                val charCount = sentencesRef[i].length.coerceAtLeast(1)
+                val speakMs = ((charCount * 66L) / safeRate).toLong().coerceAtLeast(850L)
+                acc += speakMs + pauseAdjusted
+            }
+            totalDurationMs = acc.coerceAtLeast(1000L)
+        }
+
+        fun positionFor(index: Int, status: PlaybackStatus): Long {
+            if (sentencesRef.isEmpty() || startOffsetsMs.isEmpty()) return 0L
+            if (status == PlaybackStatus.COMPLETED) return totalDurationMs
+            val safeIdx = index.coerceIn(0, startOffsetsMs.lastIndex)
+            return startOffsetsMs[safeIdx]
+        }
+
+        fun sentenceIndexAt(positionMs: Long): Int {
+            if (startOffsetsMs.isEmpty()) return 0
+            val clamped = positionMs.coerceIn(0L, totalDurationMs)
+            val pos = startOffsetsMs.binarySearch(clamped)
+            return if (pos >= 0) {
+                pos
+            } else {
+                (-pos - 2).coerceIn(0, startOffsetsMs.lastIndex)
+            }
+        }
+    }
+
+    private var cachedTimeline: BookTimeline? = null
+
+    private fun getOrBuildTimeline(): BookTimeline {
+        val sentences = ttsManager.sentences.value
+        val settings = ttsManager.settings.value
+        val existing = cachedTimeline
+        if (existing != null &&
+            existing.sentencesRef === sentences &&
+            existing.speechRate == settings.speechRate &&
+            existing.sentencePauseMs == settings.sentencePauseMs
+        ) {
+            return existing
+        }
+        return BookTimeline(
+            sentencesRef = sentences,
+            speechRate = settings.speechRate,
+            sentencePauseMs = settings.sentencePauseMs
+        ).also { cachedTimeline = it }
+    }
+
     /**
      * BroadcastReceiver giám sát trạng thái tai nghe (tai nghe dây 3.5mm/Type-C và tai nghe Bluetooth):
      * - Khi rút tai nghe (ACTION_AUDIO_BECOMING_NOISY hoặc HEADSET_PLUG state=0): Tự động tạm dừng để âm thanh không phát ra loa ngoài.
@@ -295,6 +357,16 @@ class TtsAudioService : Service() {
                     ttsManager.previous()
                 }
 
+                override fun onSeekTo(pos: Long) {
+                    val timeline = getOrBuildTimeline()
+                    if (timeline.sentencesRef.isNotEmpty()) {
+                        val targetIdx = timeline.sentenceIndexAt(pos)
+                        ttsManager.seekTo(targetIdx)
+                        updateMediaSessionMetadata()
+                        updateMediaSessionState(ttsManager.playbackStatus.value)
+                    }
+                }
+
                 override fun onStop() {
                     resumeOnFocusGain = false
                     abandonAudioFocus()
@@ -310,8 +382,8 @@ class TtsAudioService : Service() {
 
     private fun observePlaybackState() {
         ttsManager.playbackStatus.onEach { status ->
-            updateMediaSessionState(status)
             updateMediaSessionMetadata()
+            updateMediaSessionState(status)
             when (status) {
                 PlaybackStatus.PLAYING -> {
                     requestAudioFocus()
@@ -344,6 +416,7 @@ class TtsAudioService : Service() {
 
         ttsManager.currentIndex.onEach {
             updateMediaSessionMetadata()
+            updateMediaSessionState(ttsManager.playbackStatus.value)
             if (isForegroundActive && (
                 ttsManager.playbackStatus.value == PlaybackStatus.PLAYING ||
                 ttsManager.playbackStatus.value == PlaybackStatus.PAUSED
@@ -351,13 +424,27 @@ class TtsAudioService : Service() {
                 updateNotification()
             }
         }.launchIn(serviceScope)
+
+        ttsManager.sentences.onEach {
+            updateMediaSessionMetadata()
+            updateMediaSessionState(ttsManager.playbackStatus.value)
+            if (isForegroundActive) {
+                updateNotification()
+            }
+        }.launchIn(serviceScope)
+
+        ttsManager.settings.onEach {
+            updateMediaSessionMetadata()
+            updateMediaSessionState(ttsManager.playbackStatus.value)
+        }.launchIn(serviceScope)
     }
 
     private fun updateMediaSessionMetadata() {
+        val timeline = getOrBuildTimeline()
         val currentIndex = ttsManager.currentIndex.value
-        val total = ttsManager.sentences.value.size
+        val total = timeline.sentencesRef.size
         val displayIndex = if (total > 0) (currentIndex + 1).coerceAtMost(total) else 0
-        val currentSentence = ttsManager.sentences.value.getOrNull(currentIndex) ?: "NovelR - Đọc Sách TTS"
+        val currentSentence = timeline.sentencesRef.getOrNull(currentIndex) ?: "NovelR - Đọc Sách TTS"
         val rawTitle = ttsManager.bookTitle.value.ifBlank { "NovelR AudioBook" }
         val engineLabel = when (ttsManager.settings.value.engineType) {
             TtsEngineType.GOOGLE_ONLINE -> "Google Rõ Chữ • Câu $displayIndex/$total"
@@ -373,6 +460,7 @@ class TtsAudioService : Service() {
             .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, rawTitle)
             .putLong(MediaMetadataCompat.METADATA_KEY_TRACK_NUMBER, displayIndex.toLong())
             .putLong(MediaMetadataCompat.METADATA_KEY_NUM_TRACKS, total.toLong())
+            .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, timeline.totalDurationMs)
             .build()
 
         mediaSession.setMetadata(metadata)
@@ -454,30 +542,40 @@ class TtsAudioService : Service() {
             android.R.drawable.ic_media_play
         }
 
+        val progressPercent = if (total > 0) ((displayIndex * 100) / total).coerceIn(0, 100) else 0
+        val mediaStyle = androidx.media.app.NotificationCompat.MediaStyle()
+            .setMediaSession(mediaSession.sessionToken)
+            .setShowActionsInCompactView(0, 1, 2)
+
         val publicNotification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("$titlePrefix ($displayIndex / $total)")
-            .setContentText("Đang phát sách nói...")
+            .setContentTitle("$titlePrefix ($displayIndex / $total • $progressPercent%)")
+            .setContentText(if (isPlaying) "Đang đọc câu $displayIndex / $total" else "Đang tạm dừng tại câu $displayIndex / $total")
             .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
+            .setContentIntent(contentIntent)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(isPlaying)
+            .setProgress(total.coerceAtLeast(1), displayIndex, false)
+            .addAction(android.R.drawable.ic_media_previous, "Câu trước", prevIntent)
+            .addAction(playPauseIcon, if (isPlaying) "Tạm dừng" else "Đọc tiếp", playPauseIntent)
+            .addAction(android.R.drawable.ic_media_next, "Câu sau", nextIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Dừng", stopIntent)
+            .setStyle(mediaStyle)
             .build()
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("$titlePrefix ($displayIndex / $total)")
+            .setContentTitle("$titlePrefix ($displayIndex / $total • $progressPercent%)")
             .setContentText(currentSentence)
             .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
             .setContentIntent(contentIntent)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicNotification)
             .setOngoing(isPlaying)
+            .setProgress(total.coerceAtLeast(1), displayIndex, false)
             .addAction(android.R.drawable.ic_media_previous, "Câu trước", prevIntent)
             .addAction(playPauseIcon, if (isPlaying) "Tạm dừng" else "Đọc tiếp", playPauseIntent)
             .addAction(android.R.drawable.ic_media_next, "Câu sau", nextIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Dừng", stopIntent)
-            .setStyle(
-                androidx.media.app.NotificationCompat.MediaStyle()
-                    .setMediaSession(mediaSession.sessionToken)
-                    .setShowActionsInCompactView(0, 1, 2)
-            )
+            .setStyle(mediaStyle)
             .build()
     }
 
@@ -489,15 +587,21 @@ class TtsAudioService : Service() {
             PlaybackStatus.IDLE -> PlaybackStateCompat.STATE_NONE
         }
 
+        val timeline = getOrBuildTimeline()
+        val positionMs = timeline.positionFor(ttsManager.currentIndex.value, status)
+        val playbackSpeed = if (status == PlaybackStatus.PLAYING) 1.0f else 0.0f
+
         val stateBuilder = PlaybackStateCompat.Builder()
             .setActions(
                 PlaybackStateCompat.ACTION_PLAY or
                         PlaybackStateCompat.ACTION_PAUSE or
+                        PlaybackStateCompat.ACTION_PLAY_PAUSE or
                         PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
                         PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+                        PlaybackStateCompat.ACTION_SEEK_TO or
                         PlaybackStateCompat.ACTION_STOP
             )
-            .setState(playbackState, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, 1.0f)
+            .setState(playbackState, positionMs, playbackSpeed)
 
         mediaSession.setPlaybackState(stateBuilder.build())
     }

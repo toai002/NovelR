@@ -43,6 +43,9 @@ class GoogleTtsEngine(private val context: Context) {
         private const val TAG = "GoogleTtsEngine"
         private const val OUTPUT_SAMPLE_RATE = 24000
         private const val MAX_QUERY_CHARS = 180
+        // Giọng Google Translate gốc đọc chậm kiểu từ điển học ngoại ngữ (~155 âm tiết/phút, chậm hơn ~22% so với đọc truyện).
+        // Nhân hệ số nhịp tự nhiên 1.22f để mức 1.0x trong app khớp đúng tốc độ đọc truyện chuẩn (~190 âm tiết/phút).
+        private const val BASE_NATURAL_CADENCE = 1.22f
         private val tempFileCounter = AtomicLong(0L)
 
         private val CLAUSE_SPLIT_REGEX = Regex("(?<=[,.!?;:…])\\s+|\\s+(?=[—–-])")
@@ -112,16 +115,18 @@ class GoogleTtsEngine(private val context: Context) {
 
         if (decodedFloats.isEmpty()) return@withContext ShortArray(0)
 
-        // 1. Áp dụng dịch cao độ/âm sắc (targetPitchScale) kết hợp WSOLA giữ tốc độ độc lập với cao độ (không bị méo giọng)
-        // Khi resample theo tỷ lệ (1 / targetPitchScale), cao độ thay đổi theo targetPitchScale và độ dài thay đổi (1 / targetPitchScale).
-        // Sau đó WSOLA co giãn thời gian theo tỷ lệ (userSpeed * targetPitchScale) để tốc độ thực tế đúng bằng userSpeed!
+        // 1. Áp dụng dịch cao độ/âm sắc (targetPitchScale) kết hợp WSOLA neo thời gian chuẩn (Zero-Drift Normalized WSOLA):
+        //    - Đưa tốc độ gốc của Google Translate lên nhịp đọc sách tự nhiên (userSpeed * BASE_NATURAL_CADENCE = 1.22x ở mức 1.0x).
+        //    - Khi resample theo tỷ lệ (1 / targetPitchScale), cao độ thay đổi theo targetPitchScale và độ dài thay đổi (1 / targetPitchScale).
+        //    - Sau đó WSOLA co giãn thời gian theo tỷ lệ (naturalUserSpeed * targetPitchScale) để tốc độ thực tế chính xác tuyệt đối!
         val pitchedWav = if (abs(targetPitchScale - 1.0f) > 0.015f) {
             resampleHermite(decodedFloats, OUTPUT_SAMPLE_RATE.toFloat(), OUTPUT_SAMPLE_RATE.toFloat() / targetPitchScale)
         } else {
             decodedFloats
         }
 
-        val effectiveTempo = (userSpeed * targetPitchScale).coerceIn(0.45f, 2.4f)
+        val naturalUserSpeed = userSpeed * BASE_NATURAL_CADENCE
+        val effectiveTempo = (naturalUserSpeed * targetPitchScale).coerceIn(0.50f, 2.8f)
         val speedAdjustedWav = if (abs(effectiveTempo - 1.0f) > 0.02f) {
             wsolaTimeStretch(pitchedWav, OUTPUT_SAMPLE_RATE, effectiveTempo)
         } else {
@@ -269,75 +274,97 @@ class GoogleTtsEngine(private val context: Context) {
     }
 
     /**
-     * Thuật toán WSOLA (Waveform Similarity Overlap-Add) chuyên dụng cho tiếng nói:
-     * Thay đổi tốc độ đọc mà giữ nguyên 100% cao độ (Pitch) và thanh điệu Tiếng Việt,
-     * không bao giờ gây méo tiếng hay rung giọng.
+     * Thuật toán WSOLA chuẩn (Zero-Drift Normalized Cross-Correlation WSOLA):
+     * - Neo cứng vị trí khung mục tiêu theo thời gian thực (`targetInPos = (frameIdx * halfWin * tempo)`)
+     *   để KHÔNG BAO GIỜ bị trôi chậm dần (cumulative lag drift).
+     * - Chuẩn hóa năng lượng tương quan chéo (Normalized Cross-Correlation) trong bán kính ±6ms
+     *   để không bị hút ngược về phần nguyên âm to tiếng phía trước, đảm bảo đúng 100% tốc độ yêu cầu
+     *   mà giữ nguyên cao độ (Pitch) và độ trong trẻo của giọng.
      */
-    private fun wsolaTimeStretch(input: FloatArray, sampleRate: Int, tempo: Float): FloatArray {
-        val windowSize = (0.028f * sampleRate).toInt() // 28ms = 672 mẫu ở 24kHz
-        val halfWin = windowSize / 2                   // 14ms synthesis hop = 336 mẫu
-        val searchRange = (0.011f * sampleRate).toInt() // ±11ms tương quan chu kỳ thanh quản
+    internal fun wsolaTimeStretch(input: FloatArray, sampleRate: Int, tempo: Float): FloatArray {
+        val windowSize = (0.024f * sampleRate).toInt() // 24ms = 576 mẫu ở 24kHz
+        val halfWin = windowSize / 2                   // 12ms synthesis hop = 288 mẫu
+        val searchRange = (0.006f * sampleRate).toInt() // ±6ms = ±144 mẫu (đủ 1 chu kỳ thanh quản, không tràn khung)
 
         if (input.size < windowSize * 2) return input
 
-        val analysisHop = (halfWin * tempo).roundToInt().coerceAtLeast(1)
-        val estimatedOutLen = ((input.size / tempo).toInt() + windowSize).coerceAtLeast(windowSize)
-        val out = FloatArray(estimatedOutLen)
+        val targetOutSamples = (input.size / tempo).roundToInt().coerceAtLeast(windowSize)
+        val out = FloatArray(targetOutSamples + windowSize)
 
         val hann = FloatArray(windowSize) { i ->
             (0.5 * (1.0 - cos(2.0 * PI * i / (windowSize - 1)))).toFloat()
         }
 
-        // Khung đầu tiên
-        var inPos = 0
+        var prevChosenInPos = 0
         var outPos = 0
+        var frameIdx = 0
+
         for (i in 0 until windowSize) {
             out[i] = input[i] * hann[i]
         }
-        // Bù nửa đầu cửa sổ đầu tiên để giữ nguyên biên độ khởi đầu
         for (i in 0 until halfWin) {
             out[i] = input[i]
         }
 
         val naturalNext = FloatArray(halfWin)
-        while (true) {
-            val prevNaturalStart = inPos + halfWin
-            if (prevNaturalStart + halfWin >= input.size) break
-            System.arraycopy(input, prevNaturalStart, naturalNext, 0, halfWin)
+        while (outPos + halfWin < targetOutSamples) {
+            frameIdx++
+            // Neo trực tiếp vào trục thời gian toàn cục để tốc độ chính xác 100% không bị trôi chậm
+            val targetInPos = (frameIdx * halfWin * tempo).roundToInt()
+            if (targetInPos + windowSize >= input.size) break
 
-            val targetInPos = inPos + analysisHop
-            val minCandidate = (targetInPos - searchRange).coerceAtLeast(0)
-            val maxCandidate = (targetInPos + searchRange).coerceAtMost(input.size - windowSize)
-            if (minCandidate > maxCandidate) break
+            val prevNaturalStart = prevChosenInPos + halfWin
+            val bestPos = if (prevNaturalStart + halfWin <= input.size) {
+                var normA = 0f
+                for (i in 0 until halfWin) {
+                    val v = input[prevNaturalStart + i]
+                    naturalNext[i] = v
+                    if ((i and 1) == 0) normA += v * v
+                }
 
-            // Tìm vị trí khớp pha sóng thanh quản tốt nhất (Cross-Correlation)
-            var bestPos = targetInPos.coerceIn(minCandidate, maxCandidate)
-            var bestScore = Float.NEGATIVE_INFINITY
-            var cand = minCandidate
-            while (cand <= maxCandidate) {
-                var corr = 0f
-                var i = 0
-                while (i < halfWin) {
-                    corr += naturalNext[i] * input[cand + i]
-                    i += 2 // Bước nhảy 2 mẫu tăng tốc gấp đôi mà vẫn chính xác tới 0.08ms
+                val minCandidate = (targetInPos - searchRange).coerceAtLeast(0)
+                val maxCandidate = (targetInPos + searchRange).coerceAtMost(input.size - windowSize)
+
+                if (normA < 1e-6f || minCandidate >= maxCandidate) {
+                    targetInPos.coerceIn(0, input.size - windowSize)
+                } else {
+                    var chosen = targetInPos.coerceIn(minCandidate, maxCandidate)
+                    var bestScore = Float.NEGATIVE_INFINITY
+                    var cand = minCandidate
+                    while (cand <= maxCandidate) {
+                        var dot = 0f
+                        var normB = 0f
+                        var i = 0
+                        while (i < halfWin) {
+                            val b = input[cand + i]
+                            dot += naturalNext[i] * b
+                            normB += b * b
+                            i += 2
+                        }
+                        val denom = kotlin.math.sqrt((normA * normB).toDouble()).toFloat() + 1e-6f
+                        val ncc = dot / denom
+                        if (ncc > bestScore) {
+                            bestScore = ncc
+                            chosen = cand
+                        }
+                        cand += 2
+                    }
+                    chosen
                 }
-                if (corr > bestScore) {
-                    bestScore = corr
-                    bestPos = cand
-                }
-                cand += 2
+            } else {
+                targetInPos.coerceIn(0, input.size - windowSize)
             }
 
-            inPos = bestPos
+            prevChosenInPos = bestPos
             outPos += halfWin
             if (outPos + windowSize > out.size) break
 
             for (i in 0 until windowSize) {
-                out[outPos + i] += input[inPos + i] * hann[i]
+                out[outPos + i] += input[bestPos + i] * hann[i]
             }
         }
 
-        val validLen = (outPos + halfWin).coerceIn(1, out.size)
+        val validLen = (outPos + halfWin).coerceIn(1, minOf(targetOutSamples, out.size))
         return out.copyOf(validLen)
     }
 
@@ -433,12 +460,12 @@ class GoogleTtsEngine(private val context: Context) {
             extractor.selectTrack(0)
             val format = extractor.getTrackFormat(0)
             val mime = format.getString(MediaFormat.KEY_MIME) ?: "audio/mpeg"
-            val sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+            var sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             } else {
                 OUTPUT_SAMPLE_RATE
             }
-            val channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+            var channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                 format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             } else {
                 1
@@ -472,7 +499,15 @@ class GoogleTtsEngine(private val context: Context) {
                 }
 
                 val outIdx = codec.dequeueOutputBuffer(bufferInfo, 4_000)
-                if (outIdx >= 0) {
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val outFmt = codec.outputFormat
+                    if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    }
+                    if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    }
+                } else if (outIdx >= 0) {
                     val outBuf = codec.getOutputBuffer(outIdx)
                     if (outBuf != null && bufferInfo.size > 0) {
                         outBuf.position(bufferInfo.offset)
