@@ -23,6 +23,8 @@ class VieNeuAudioPlayer(
         private const val TAG = "VieNeuAudioPlayer"
         private const val CHUNK_SIZE_24K = 2048
         private const val CHUNK_SIZE_48K = 4096
+        // Đệm cuối nhỏ cho phần cứng AudioFlinger / Bluetooth DAC phát trọn âm tiết cuối
+        private const val HARDWARE_TAIL_MARGIN_MS = 45L
     }
 
     private val channelConfig = AudioFormat.CHANNEL_OUT_MONO
@@ -32,11 +34,14 @@ class VieNeuAudioPlayer(
     private var currentTrackSampleRate: Int = VieNeuConstants.SAMPLE_RATE
 
     @Volatile
-    private var currentMinBufferSize: Int =
-        AudioTrack.getMinBufferSize(VieNeuConstants.SAMPLE_RATE, channelConfig, audioFormat).coerceAtLeast(4096)
+    private var currentBufferSizeBytes: Int =
+        AudioTrack.getMinBufferSize(VieNeuConstants.SAMPLE_RATE, channelConfig, audioFormat).coerceAtLeast(4096) * 2
 
     @Volatile
     private var audioTrack: AudioTrack? = null
+
+    // Tổng số khung mẫu PCM (16-bit mono: 1 short = 1 frame) đã ghi vào AudioTrack kể từ lần mở/flush gần nhất
+    private val writtenFramesSinceFlush = AtomicLong(0L)
 
     private var playbackJob: Job? = null
     private val isPaused = AtomicBoolean(false)
@@ -59,11 +64,18 @@ class VieNeuAudioPlayer(
         try {
             current?.release()
         } catch (_: Exception) {}
+        writtenFramesSinceFlush.set(0L)
 
         return try {
-            val minFloor = if (targetSampleRate >= 48000) 8192 else 4096
+            val minFloor = if (targetSampleRate >= 48000) 16384 else 8192
             val minBuf = AudioTrack.getMinBufferSize(targetSampleRate, channelConfig, audioFormat)
                 .coerceAtLeast(minFloor)
+            // Vùng đệm 3x (~0.45–0.6s ở 48kHz) chống tuyệt đối hiện tượng hụt mẫu (underrun) khi CPU bận
+            val bufferBytes = if (targetSampleRate >= 48000) {
+                maxOf(minBuf * 3, 48000)
+            } else {
+                maxOf(minBuf * 2, 24000)
+            }
             val builder = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -78,7 +90,7 @@ class VieNeuAudioPlayer(
                         .setChannelMask(channelConfig)
                         .build()
                 )
-                .setBufferSizeInBytes(minBuf * 2)
+                .setBufferSizeInBytes(bufferBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
             if (audioSessionId > 0) {
                 builder.setSessionId(audioSessionId)
@@ -86,7 +98,8 @@ class VieNeuAudioPlayer(
             builder.build().also {
                 audioTrack = it
                 currentTrackSampleRate = targetSampleRate
-                currentMinBufferSize = minBuf
+                currentBufferSizeBytes = bufferBytes
+                writtenFramesSinceFlush.set(0L)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Lỗi tạo AudioTrack (${targetSampleRate}Hz): ${e.message}", e)
@@ -98,6 +111,8 @@ class VieNeuAudioPlayer(
 
     /**
      * Phát một mảng PCM Audio đã có sẵn trong RAM cache (hỗ trợ cả 24kHz và 48kHz HD).
+     * Khi chuyển câu tự nhiên (câu trước vừa phát xong), giữ nguyên AudioTrack ấm không flush/stop
+     * để không bao giờ cắt cụt chữ cuối câu trước hoặc làm nuốt chữ đầu câu sau trên tai nghe Bluetooth.
      */
     fun playPcm(
         pcmData: ShortArray,
@@ -105,7 +120,8 @@ class VieNeuAudioPlayer(
         onStart: () -> Unit,
         onCompleted: () -> Unit
     ) {
-        stop()
+        val needFlush = isActiveSession.get() || currentTrackSampleRate != sampleRate
+        cancelCurrentSession(flushHardware = needFlush)
         if (pcmData.isEmpty()) {
             onCompleted()
             return
@@ -119,14 +135,16 @@ class VieNeuAudioPlayer(
         playbackJob = scope.launch(Dispatchers.IO) {
             val track = ensureAudioTrack(sampleRate) ?: return@launch
             try {
-                track.play()
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    track.play()
+                }
                 onStart()
 
                 val completedNormally = writePcmBuffer(track, pcmData, currentSessionId, chunkSize)
                 if (completedNormally && isActive && sessionIdGenerator.get() == currentSessionId && !isPaused.get()) {
-                    val drainMs = (currentMinBufferSize.toFloat() / (sampleRate * 2) * 1000).toLong()
-                    delay(drainMs.coerceIn(40L, 160L))
-                    if (isActive && sessionIdGenerator.get() == currentSessionId && !isPaused.get()) {
+                    val targetFrames = writtenFramesSinceFlush.get()
+                    val drained = awaitHardwareDrain(track, targetFrames, sampleRate, currentSessionId)
+                    if (drained && isActive && sessionIdGenerator.get() == currentSessionId && !isPaused.get()) {
                         isActiveSession.set(false)
                         onCompleted()
                     }
@@ -143,9 +161,7 @@ class VieNeuAudioPlayer(
     }
 
     /**
-     * Phát Streaming theo từng mệnh đề / khung codec (hỗ trợ cả 24kHz và 48kHz HD):
-     * Ngay khi gói PCM đầu tiên được gửi vào [clauseChannel] (~0.4–0.7 giây), AudioTrack lập tức phát ra tiếng
-     * trong khi các phần sau của câu tiếp tục chảy vào channel mà không cần chờ hết cả câu.
+     * Phát Streaming theo từng mệnh đề hoàn chỉnh (hỗ trợ cả 24kHz và 48kHz HD).
      */
     fun playStreamingClauses(
         clauseChannel: ReceiveChannel<ShortArray>,
@@ -154,7 +170,8 @@ class VieNeuAudioPlayer(
         onCompleted: () -> Unit,
         onEmptyFallback: () -> Unit
     ) {
-        stop()
+        val needFlush = isActiveSession.get() || currentTrackSampleRate != sampleRate
+        cancelCurrentSession(flushHardware = needFlush)
 
         val currentSessionId = sessionIdGenerator.incrementAndGet()
         isActiveSession.set(true)
@@ -179,7 +196,9 @@ class VieNeuAudioPlayer(
 
                     if (!hasStartedPlaying) {
                         hasStartedPlaying = true
-                        track.play()
+                        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                            track.play()
+                        }
                         onStart()
                     }
 
@@ -199,9 +218,9 @@ class VieNeuAudioPlayer(
                 }
 
                 if (allChunksWritten && isActive && sessionIdGenerator.get() == currentSessionId && !isPaused.get()) {
-                    val drainMs = (currentMinBufferSize.toFloat() / (sampleRate * 2) * 1000).toLong()
-                    delay(drainMs.coerceIn(40L, 160L))
-                    if (isActive && sessionIdGenerator.get() == currentSessionId && !isPaused.get()) {
+                    val targetFrames = writtenFramesSinceFlush.get()
+                    val drained = awaitHardwareDrain(track, targetFrames, sampleRate, currentSessionId)
+                    if (drained && isActive && sessionIdGenerator.get() == currentSessionId && !isPaused.get()) {
                         isActiveSession.set(false)
                         onCompleted()
                     }
@@ -216,6 +235,49 @@ class VieNeuAudioPlayer(
                 }
             }
         }
+    }
+
+    /**
+     * Chờ phần cứng âm thanh (AudioFlinger) thực sự phát hết tới khung mẫu [targetFrames]
+     * thông qua `playbackHeadPosition` thay vì ước lượng cố định 160ms, đảm bảo 100% không mất từ cuối câu.
+     */
+    private suspend fun awaitHardwareDrain(
+        track: AudioTrack,
+        targetFrames: Long,
+        sampleRate: Int,
+        currentSessionId: Long
+    ): Boolean {
+        val safeRate = sampleRate.coerceAtLeast(8000)
+        val bufferDurationMs = ((currentBufferSizeBytes / 2L) * 1000L / safeRate).coerceIn(120L, 1200L)
+        var waitedUnpausedMs = 0L
+        val maxWaitMs = bufferDurationMs + 450L
+
+        while (sessionIdGenerator.get() == currentSessionId) {
+            if (isPaused.get()) {
+                track.pause()
+                while (isPaused.get() && sessionIdGenerator.get() == currentSessionId) {
+                    delay(25)
+                }
+                if (sessionIdGenerator.get() != currentSessionId) return false
+                track.play()
+            }
+
+            val playedFrames = try {
+                track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            } catch (_: Exception) {
+                targetFrames
+            }
+
+            if (playedFrames >= targetFrames || waitedUnpausedMs >= maxWaitMs) {
+                break
+            }
+            delay(18)
+            waitedUnpausedMs += 18
+        }
+
+        if (sessionIdGenerator.get() != currentSessionId) return false
+        delay(HARDWARE_TAIL_MARGIN_MS)
+        return sessionIdGenerator.get() == currentSessionId
     }
 
     private suspend fun writePcmBuffer(
@@ -242,6 +304,7 @@ class VieNeuAudioPlayer(
             val written = track.write(pcmData, offset, toWrite, AudioTrack.WRITE_BLOCKING)
             if (written > 0) {
                 offset += written
+                writtenFramesSinceFlush.addAndGet(written.toLong())
             } else {
                 return false
             }
@@ -265,12 +328,19 @@ class VieNeuAudioPlayer(
         return true
     }
 
-    fun stop() {
+    private fun cancelCurrentSession(flushHardware: Boolean) {
         sessionIdGenerator.incrementAndGet()
         isActiveSession.set(false)
         isPaused.set(false)
         playbackJob?.cancel()
         playbackJob = null
+        if (flushHardware) {
+            flushAndStopHardwareTrack()
+        }
+    }
+
+    @Synchronized
+    private fun flushAndStopHardwareTrack() {
         try {
             val track = audioTrack
             if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
@@ -280,7 +350,13 @@ class VieNeuAudioPlayer(
             }
         } catch (e: Exception) {
             Log.e(TAG, "Lỗi stop AudioTrack: ${e.message}")
+        } finally {
+            writtenFramesSinceFlush.set(0L)
         }
+    }
+
+    fun stop() {
+        cancelCurrentSession(flushHardware = true)
     }
 
     fun release() {

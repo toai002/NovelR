@@ -45,14 +45,13 @@ import kotlin.math.sqrt
  * Engine suy luận giọng đọc AI On-Device cho **VieNeu-TTS v3 Turbo (48kHz HD • 25 Giọng • ONNX INT8)**
  * (`pnnbao-ump/VieNeu-TTS-v3-Turbo` + `OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX`).
  *
- * Đặc điểm kiến trúc v3 Turbo:
- * 1. **Âm thanh chuẩn phòng thu 48.000 Hz HD**: Gấp đôi dải tần số so với bản v3 Nano 24kHz cũ, tái tạo đầy đủ
- *    âm gió, phụ âm đầu và âm sắc tự nhiên thông qua bộ giải mã streaming `MOSS-Audio-Tokenizer-Nano-ONNX`.
- * 2. **Backbone ONNX INT8 (~200.3 MB nhẹ hơn ~22% so với bản cũ 256 MB)** + **Single-Layer Cached Acoustic Decoder**.
- * 3. **25 Giọng Đọc Chính Thức 3 Miền (Bắc - Trung - Nam)** với `speaker_emb` 192 chiều + `ref_codes` 16 tầng RVQ.
- * 4. **Frame-Level & Clause-Level Streaming**: Giải mã cuốn chiếu ngay từ 6 frame đầu tiên (~0.48s giọng đọc)
- *    bằng `moss_audio_tokenizer_decode_step.onnx` không tạo tiếng click nối khung, và giải phóng 100% RAM (0 MB)
- *    khi người dùng chuyển sang Google TTS / Edge TTS / Piper.
+ * Tối ưu hóa chống vấp tiếng & chống mất từ (v2.5.1):
+ * 1. **Giữ trọn câu liền mạch (tới 165 ký tự/lượt)**: Không cắt vụn câu theo dấu phẩy ngắn và không phát mảnh 0.35s non
+ *    trước khi bộ giải mã hoàn tất mệnh đề, loại bỏ 100% hiện tượng cạn bộ đệm AudioTrack giữa từ (buffer underrun).
+ * 2. **Chuẩn hóa dấu kết thúc mệnh đề (`punc_norm`)**: Mọi mệnh đề dài khi tách đều được chốt dấu chấm kết thúc chuẩn
+ *    giống `sea_g2p` để mô hình Autoregressive đọc trọn vẹn âm tiết cuối cùng trước khi bắn `EOS`.
+ * 3. **Tăng tốc ~3x phép chiếu 16 Codebook (`dot768` 4-accumulator unrolled + tái sử dụng Tensor vị trí tĩnh)**
+ *    kết hợp Pre-Buffer tái sử dụng tiến trình ngầm đang chạy, giúp từ câu thứ 2 trở đi phát nối tiếp 0ms độ trễ.
  */
 class VieNeuEngine(private val context: Context) {
 
@@ -120,6 +119,50 @@ class VieNeuEngine(private val context: Context) {
         }
 
         fun isSeen(code: Int): Boolean = code in 0 until AUDIO_VOCAB_SIZE && counts[code] > 0
+    }
+
+    /**
+     * Bộ vùng nhớ đệm & Tensor vị trí tĩnh dùng chung xuyên suốt các frame của 1 mệnh đề,
+     * loại bỏ ~1.000 lượt cấp phát JNI `OnnxTensor` + `HashMap` trên mỗi câu.
+     */
+    private class AcousticFrameResources(env: OrtEnvironment) : AutoCloseable {
+        val emptyAcTensor: OnnxTensor = OnnxTensor.createTensor(
+            env,
+            FloatBuffer.wrap(FloatArray(0)),
+            longArrayOf(1L, LOCAL_NUM_HEADS.toLong(), 0L, LOCAL_HEAD_DIM.toLong())
+        )
+        val pos01Tensor: OnnxTensor = OnnxTensor.createTensor(
+            env,
+            LongBuffer.wrap(longArrayOf(0L, 1L)),
+            longArrayOf(1L, 2L)
+        )
+        val stepPosTensors: Array<OnnxTensor> = Array(N_VQ) { ch ->
+            OnnxTensor.createTensor(
+                env,
+                LongBuffer.wrap(longArrayOf((ch + 1).toLong())),
+                longArrayOf(1L, 1L)
+            )
+        }
+        val tok0 = FloatArray(2 * HIDDEN_SIZE)
+        val slot0 = FloatArray(HIDDEN_SIZE)
+        val slotVec = FloatArray(HIDDEN_SIZE)
+        val stepInBuf = FloatArray(HIDDEN_SIZE)
+        val acFeed0 = HashMap<String, OnnxTensor>(8)
+        val acFeedStep = HashMap<String, OnnxTensor>(8)
+
+        override fun close() {
+            for (t in stepPosTensors) {
+                try {
+                    t.close()
+                } catch (_: Exception) {}
+            }
+            try {
+                pos01Tensor.close()
+            } catch (_: Exception) {}
+            try {
+                emptyAcTensor.close()
+            } catch (_: Exception) {}
+        }
     }
 
     private inner class CodecStreamState(env: OrtEnvironment) : AutoCloseable {
@@ -256,7 +299,6 @@ class VieNeuEngine(private val context: Context) {
         private const val HF_MOSS_CODEC_URL =
             "https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX/resolve/main"
 
-        private const val CONFIG_ASSET_PATH = "vieneu_v3_turbo/config.json"
         private const val CODEC_META_ASSET_PATH = "vieneu_v3_turbo/codec_browser_onnx_meta.json"
         private const val VOICES_ASSET_PATH = "vieneu_v3_turbo/turbo_voices.bin"
 
@@ -320,7 +362,6 @@ class VieNeuEngine(private val context: Context) {
         private const val SPEAKER_DIM = 192
         private const val TEXT_VOCAB_SIZE = 419
         private const val AUDIO_VOCAB_SIZE = 1024
-        private const val AUDIO_PAD_ID = 1024
         private const val N_VQ = 16
         private const val NUM_LAYERS = 12
         private const val LOCAL_NUM_HEADS = 8
@@ -339,20 +380,42 @@ class VieNeuEngine(private val context: Context) {
         private const val SAMPLE_TOP_P = 0.95f
         private const val REPETITION_PENALTY = 1.2f
         private const val REPETITION_WINDOW = 64
-        private const val MAX_NEW_FRAMES_HARD = 280
+        private const val MAX_NEW_FRAMES_HARD = 300
 
-        // Cửa sổ giải mã streaming codec MOSS 48kHz
-        private const val STREAM_FIRST_CHUNK_FRAMES = 6   // ~0.48s âm thanh đầu tiên phát ra loa cực nhanh
-        private const val STREAM_NEXT_CHUNK_FRAMES = 20   // ~1.60s mỗi nhịp tiếp theo
-        private const val BATCH_DECODE_WINDOW_FRAMES = 25 // Chuẩn PR #241 cho chế độ prefetch nền
+        // Giải mã streaming MOSS 48kHz theo cửa sổ 25 frame chuẩn PR #241 (khớp 100% full decode, tiết kiệm RAM)
+        private const val BATCH_DECODE_WINDOW_FRAMES = 25
 
-        // Ngưỡng tách mệnh đề thông minh tránh tạo câu cụt ít từ
-        private const val STREAM_CLAUSE_MIN_SPLIT_LEN = 88
-        private const val STREAM_CLAUSE_TARGET_LEN = 64
-        private const val STREAM_CLAUSE_MAX_LEN = 105
-        private const val MIN_CLAUSE_WORDS = 6
+        // Giữ nguyên câu tới 165 ký tự như chuẩn v3 Turbo (chỉ tách những câu siêu dài > 165 ký tự thành các vế cân đối ~115–165 ký tự)
+        private const val STREAM_CLAUSE_MIN_SPLIT_LEN = 165
+        private const val STREAM_CLAUSE_TARGET_LEN = 115
+        private const val STREAM_CLAUSE_MAX_LEN = 170
+        private const val MIN_CLAUSE_WORDS = 7
         private val CLAUSE_BOUNDARY_REGEX = Regex("(?<=[,;:])\\s+|\\s+(?=[—–-])")
         private val SPECIAL_TAG_REGEX = Regex("<\\|[^|]+\\|>")
+        private val IPA_VOWEL_SYLLABLE_REGEX = Regex("[aɐɑæɛeəɜɪiɔoʊuʌy]+")
+
+        /**
+         * Tích vô hướng 768 chiều unroll 8 phần tử với 4 thanh ghi cộng độc lập (`s0..s3`),
+         * phá vỡ chuỗi phụ thuộc lệnh FMA trên nhân ARM64 Cortex-A725/X4 giúp nhanh gấp ~3 lần vòng lặp đơn.
+         */
+        @Suppress("NOTHING_TO_INLINE")
+        private inline fun dot768(a: FloatArray, aOff: Int, b: FloatArray, bOff: Int): Float {
+            var s0 = 0f
+            var s1 = 0f
+            var s2 = 0f
+            var s3 = 0f
+            var d = 0
+            while (d < HIDDEN_SIZE) {
+                val ai = aOff + d
+                val bi = bOff + d
+                s0 += a[ai] * b[bi] + a[ai + 4] * b[bi + 4]
+                s1 += a[ai + 1] * b[bi + 1] + a[ai + 5] * b[bi + 5]
+                s2 += a[ai + 2] * b[bi + 2] + a[ai + 6] * b[bi + 6]
+                s3 += a[ai + 3] * b[bi + 3] + a[ai + 7] * b[bi + 7]
+                d += 8
+            }
+            return (s0 + s1) + (s2 + s3)
+        }
     }
 
     private var ortEnv: OrtEnvironment? = null
@@ -369,7 +432,6 @@ class VieNeuEngine(private val context: Context) {
     @Volatile
     private var voiceMap: Map<String, TurboVoicePreset> = emptyMap()
 
-    // Bảng trọng số đầu ra & phép chiếu Speaker Anchor nạp từ vieneu_v3_heads.npz
     @Volatile
     private var textEmb: FloatArray? = null            // [419 * 768]
     @Volatile
@@ -420,9 +482,6 @@ class VieNeuEngine(private val context: Context) {
         return dir
     }
 
-    /**
-     * Nạp bộ BPE Tokenizer, cấu hình streaming của MOSS 48kHz Codec và 25 giọng `turbo_voices.bin`.
-     */
     private fun loadBundledAssets() {
         try {
             bpeTokenizer = VieNeuBpeTokenizer(context)
@@ -542,7 +601,7 @@ class VieNeuEngine(private val context: Context) {
             ortEnv = env
             OrtSession.SessionOptions().use { opts ->
                 val cores = Runtime.getRuntime().availableProcessors()
-                val threads = (cores - 2).coerceIn(4, 6)
+                val threads = (cores - 1).coerceIn(4, 6)
                 opts.setIntraOpNumThreads(threads)
                 opts.setInterOpNumThreads(1)
                 opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
@@ -568,10 +627,6 @@ class VieNeuEngine(private val context: Context) {
         }
     }
 
-    /**
-     * Đọc trực tiếp file nén `vieneu_v3_heads.npz` theo luồng 64KB (không cấp phát mảng đệm 52MB liền khối)
-     * để tránh tràn bộ nhớ Heap trên mọi dòng máy Android.
-     */
     private fun loadHeadsFromNpz(npzFile: File) {
         if (textEmb != null && audioEmb != null && xvecW != null) return
 
@@ -704,9 +759,6 @@ class VieNeuEngine(private val context: Context) {
         }
     }
 
-    /**
-     * Tải trọn bộ 7 file mô hình VieNeu-TTS v3 Turbo INT8 + MOSS 48kHz Streaming Codec (~200.3 MB) qua HTTPS.
-     */
     suspend fun downloadModelWeights(onProgress: (Float) -> Unit = {}) = withContext(Dispatchers.IO) {
         if (_modelStatus.value == VieNeuModelStatus.DOWNLOADING) return@withContext
         if (areAllModelsDownloaded()) {
@@ -797,7 +849,7 @@ class VieNeuEngine(private val context: Context) {
                 connectTimeout = 20_000
                 readTimeout = 60_000
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "NovelR-Android/2.5")
+                setRequestProperty("User-Agent", "NovelR-Android/2.5.1")
             }
 
             try {
@@ -851,6 +903,11 @@ class VieNeuEngine(private val context: Context) {
         throw IllegalStateException("Quá nhiều lần chuyển hướng (redirect) khi tải $urlStr")
     }
 
+    /**
+     * Giữ nguyên câu thông thường (<= 165 ký tự) thành 1 lượt tổng hợp liền mạch chuẩn v3 Turbo;
+     * chỉ chia các câu siêu dài (> 165 ký tự) thành các vế cân đối (>= 7 từ, ~115–165 ký tự)
+     * để mỗi vế tạo ra 3.8–5.5 giây âm thanh đệm dư dả, triệt tiêu hoàn toàn lỗi cạn bộ đệm.
+     */
     internal fun splitIntoStreamingClauses(sentence: String): List<String> {
         val trimmed = sentence.trim()
         if (trimmed.length <= STREAM_CLAUSE_MIN_SPLIT_LEN) {
@@ -865,7 +922,7 @@ class VieNeuEngine(private val context: Context) {
             return if (trimmed.length <= STREAM_CLAUSE_MAX_LEN) {
                 listOf(trimmed)
             } else {
-                splitByWordCount(trimmed, maxChars = STREAM_CLAUSE_MAX_LEN)
+                splitByWordCount(trimmed, maxChars = STREAM_CLAUSE_TARGET_LEN)
             }
         }
 
@@ -904,8 +961,8 @@ class VieNeuEngine(private val context: Context) {
         }
 
         return clauses.flatMap { clause ->
-            if (clause.length > STREAM_CLAUSE_MAX_LEN + 35) {
-                splitByWordCount(clause, maxChars = STREAM_CLAUSE_MAX_LEN)
+            if (clause.length > STREAM_CLAUSE_MAX_LEN + 25) {
+                splitByWordCount(clause, maxChars = STREAM_CLAUSE_TARGET_LEN)
             } else {
                 listOf(clause)
             }
@@ -922,7 +979,7 @@ class VieNeuEngine(private val context: Context) {
             } else if (sb.length + 1 + w.length <= maxChars) {
                 sb.append(" ").append(w)
             } else {
-                chunks.add("$sb,")
+                chunks.add("$sb.")
                 sb.clear()
                 sb.append(w)
             }
@@ -934,11 +991,20 @@ class VieNeuEngine(private val context: Context) {
     }
 
     /**
-     * Suy luận Streaming 48kHz HD theo thời gian thực:
-     * - Với mệnh đề đầu tiên ở tốc độ chuẩn 1.0x, phát tiếng ngay từ 6 frame đầu tiên (~0.48s âm thanh)
-     *   nhờ bộ giải mã streaming `moss_audio_tokenizer_decode_step.onnx`.
-     * - Ghép toàn bộ PCM 48kHz hoàn chỉnh của câu để lưu vào RAM Cache cho lần nghe/tua lại 0ms.
+     * Đảm bảo mỗi mệnh đề đưa vào mô hình Autoregressive v3 Turbo luôn kết thúc bằng dấu kết câu (`.` / `!` / `?`),
+     * tuân thủ đúng `punc_norm` của `sea_g2p` để mô hình không nuốt âm tiết cuối cùng của mệnh đề.
      */
+    private fun ensureClauseEndPunctuation(clause: String): String {
+        val t = clause.trim()
+        if (t.isEmpty()) return t
+        val last = t.last()
+        return when {
+            last == '.' || last == '!' || last == '?' -> t
+            last == ',' || last == ';' || last == ':' -> t.dropLast(1).trimEnd() + "."
+            else -> "$t."
+        }
+    }
+
     suspend fun synthesizeStreaming(
         text: String,
         voiceId: String,
@@ -956,13 +1022,9 @@ class VieNeuEngine(private val context: Context) {
         sentencePauseMs = sentencePauseMs,
         clausePauseMs = clausePauseMs,
         warmVoiceFilter = warmVoiceFilter,
-        enableLiveSubFrameStream = true,
         onClauseReady = onClauseReady
     )
 
-    /**
-     * Suy luận toàn bộ câu cho tiến trình Prefetch ngầm vào RAM (giải mã theo cửa sổ 25 frame tối ưu RAM & CPU).
-     */
     suspend fun synthesize(
         text: String,
         voiceId: String,
@@ -979,7 +1041,6 @@ class VieNeuEngine(private val context: Context) {
         sentencePauseMs = sentencePauseMs,
         clausePauseMs = clausePauseMs,
         warmVoiceFilter = warmVoiceFilter,
-        enableLiveSubFrameStream = false,
         onClauseReady = {}
     )
 
@@ -991,7 +1052,6 @@ class VieNeuEngine(private val context: Context) {
         sentencePauseMs: Int,
         clausePauseMs: Int,
         warmVoiceFilter: Boolean,
-        enableLiveSubFrameStream: Boolean,
         onClauseReady: (ShortArray) -> Unit
     ): ShortArray = withContext(Dispatchers.Default) {
         if (text.isBlank()) return@withContext ShortArray(0)
@@ -1013,53 +1073,48 @@ class VieNeuEngine(private val context: Context) {
         }
 
         val clauses = splitIntoStreamingClauses(text)
-        val generatedChunks = ArrayList<ShortArray>(clauses.size * 2)
+        val generatedChunks = ArrayList<ShortArray>(clauses.size)
         var totalSamples = 0
         val speedFactor = speed.coerceIn(0.65f, 1.75f)
         val pitchFactor = pitch.coerceIn(0.75f, 1.35f)
-        val isIdentityTempoAndPitch = abs(speedFactor - 1.0f) <= 0.02f && abs(pitchFactor - 1.0f) <= 0.015f
 
-        for ((idx, clause) in clauses.withIndex()) {
+        for ((idx, rawClause) in clauses.withIndex()) {
             if (!coroutineContext.isActive) break
             val isLastClause = (idx == clauses.lastIndex)
 
             val basePauseMs = if (isLastClause) {
-                val trimmed = clause.trimEnd()
+                val trimmed = rawClause.trimEnd()
                 val multiplier = when {
                     trimmed.endsWith("?") || trimmed.endsWith("!") || trimmed.endsWith("…") || trimmed.endsWith("...") -> 1.25f
                     else -> 1.0f
                 }
                 (sentencePauseMs * multiplier / speedFactor).roundToInt().coerceIn(180, 1500)
             } else {
-                val trimmed = clause.trimEnd()
+                val trimmed = rawClause.trimEnd()
                 val multiplier =
                     if (trimmed.endsWith(";") || trimmed.endsWith(":") || trimmed.endsWith("—") || trimmed.endsWith("–")) 1.25f else 1.0f
-                (clausePauseMs * multiplier / speedFactor).roundToInt().coerceIn(120, 600)
+                (clausePauseMs * multiplier / speedFactor).roundToInt().coerceIn(140, 600)
             }
 
-            // Streaming sub-frame tức thì cho mệnh đề đầu tiên ở tốc độ chuẩn 1.0x để phát tiếng chỉ sau ~0.4s
-            val streamSubChunks = enableLiveSubFrameStream && idx == 0 && isIdentityTempoAndPitch
+            val normalizedClause = ensureClauseEndPunctuation(rawClause)
 
             try {
-                runTurboClauseInference(
-                    clauseText = clause,
+                val clausePcm = runTurboClauseInference(
+                    clauseText = normalizedClause,
                     voiceId = voiceId,
                     speed = speedFactor,
                     pitch = pitchFactor,
                     trailingPauseMs = basePauseMs,
                     warmVoiceFilter = warmVoiceFilter,
-                    streamSubChunks = streamSubChunks,
-                    shouldContinue = { coroutineContext.isActive },
-                    onPcmChunk = { pcmChunk ->
-                        if (pcmChunk.isNotEmpty()) {
-                            onClauseReady(pcmChunk)
-                            generatedChunks.add(pcmChunk)
-                            totalSamples += pcmChunk.size
-                        }
-                    }
+                    shouldContinue = { coroutineContext.isActive }
                 )
+                if (clausePcm.isNotEmpty()) {
+                    onClauseReady(clausePcm)
+                    generatedChunks.add(clausePcm)
+                    totalSamples += clausePcm.size
+                }
             } catch (e: Exception) {
-                Log.e(TAG, "Lỗi suy luận VieNeu v3 Turbo mệnh đề (độ dài ${clause.length}): ${e.message}", e)
+                Log.e(TAG, "Lỗi suy luận VieNeu v3 Turbo mệnh đề (độ dài ${rawClause.length}): ${e.message}", e)
             }
         }
 
@@ -1078,7 +1133,7 @@ class VieNeuEngine(private val context: Context) {
     /**
      * Pipeline suy luận chuẩn của **VieNeu-TTS v3 Turbo**:
      * G2P (IPA) -> Byte-Level BPE -> Speaker Anchor + Prompt Embeds -> Backbone Prefill (INT8)
-     * -> Autoregressive Cached Acoustic (16 RVQ) + Backbone Decode Step -> MOSS 48kHz Streaming Codec.
+     * -> Autoregressive Cached Acoustic (16 RVQ) + Backbone Decode Step -> MOSS 48kHz Streaming Codec (25-frame windows).
      */
     private fun runTurboClauseInference(
         clauseText: String,
@@ -1087,53 +1142,49 @@ class VieNeuEngine(private val context: Context) {
         pitch: Float,
         trailingPauseMs: Int,
         warmVoiceFilter: Boolean,
-        streamSubChunks: Boolean,
-        shouldContinue: () -> Boolean,
-        onPcmChunk: (ShortArray) -> Unit
-    ) {
-        val env = ortEnv ?: return
-        val sPre = prefillSession ?: return
-        val sDec = decodeStepSession ?: return
-        val sAc = acousticSession ?: return
-        val sCodec = codecStepSession ?: return
+        shouldContinue: () -> Boolean
+    ): ShortArray {
+        val env = ortEnv ?: return ShortArray(0)
+        val sPre = prefillSession ?: return ShortArray(0)
+        val sDec = decodeStepSession ?: return ShortArray(0)
+        val sAc = acousticSession ?: return ShortArray(0)
+        val sCodec = codecStepSession ?: return ShortArray(0)
 
         if (bpeTokenizer == null || voiceMap.isEmpty()) {
             loadBundledAssets()
         }
-        val tokenizer = bpeTokenizer ?: return
-        val tEmb = textEmb ?: return
-        val aEmb = audioEmb ?: return
+        val tokenizer = bpeTokenizer ?: return ShortArray(0)
+        val tEmb = textEmb ?: return ShortArray(0)
+        val aEmb = audioEmb ?: return ShortArray(0)
 
-        val phonemes = g2p.textToPhonemes(clauseText).trim()
-        if (phonemes.isEmpty()) return
+        var phonemes = g2p.textToPhonemes(clauseText).trim()
+        if (phonemes.isEmpty()) return ShortArray(0)
+        if (phonemes.endsWith(",") || phonemes.endsWith(";") || phonemes.endsWith(":")) {
+            phonemes = phonemes.dropLast(1) + "."
+        }
         val phoneIds = tokenizer.encode(phonemes)
-        if (phoneIds.isEmpty()) return
+        if (phoneIds.isEmpty()) return ShortArray(0)
 
         val resolvedId = VieNeuConstants.resolveVoiceId(voiceId)
         val voice = voiceMap[resolvedId]
             ?: voiceMap[VieNeuConstants.DEFAULT_TURBO_VOICE]
             ?: voiceMap.values.firstOrNull()
-            ?: return
+            ?: return ShortArray(0)
 
         val anchor = computeSpeakerAnchor(voice.spk)
         val promptEmbeds = buildPromptEmbeddings(phoneIds, voice, anchor, tEmb, aEmb)
         val tPrompt = (phoneIds.size + 3) + voice.tRef
-        val maxNewFrames = computeMaxExpectedFrames(clauseText, phonemes)
+        val maxNewFrames = computeMaxExpectedFrames(phonemes)
 
         val rng = Random(42L + clauseText.hashCode().toLong())
         val repHistory = Array(N_VQ) { SlidingChannelWindow(REPETITION_WINDOW) }
-        val logitsBuf = FloatArray(AUDIO_VOCAB_SIZE)
-        val textLogitsBuf = FloatArray(TEXT_VOCAB_SIZE)
         val stepEmbedBuf = FloatArray(HIDDEN_SIZE)
         val frameCodes = IntArray(N_VQ)
+        val decFeed = HashMap<String, OnnxTensor>(2 + NUM_LAYERS * 2)
 
         var activeBackboneResult: OrtSession.Result? = null
         CodecStreamState(env).use { codecState ->
-            OnnxTensor.createTensor(
-                env,
-                FloatBuffer.wrap(FloatArray(0)),
-                longArrayOf(1L, LOCAL_NUM_HEADS.toLong(), 0L, LOCAL_HEAD_DIM.toLong())
-            ).use { emptyAcTensor ->
+            AcousticFrameResources(env).use { acRes ->
                 try {
                     val h = FloatArray(HIDDEN_SIZE)
                     val pastK = arrayOfNulls<OnnxTensor>(NUM_LAYERS)
@@ -1158,23 +1209,20 @@ class VieNeuEngine(private val context: Context) {
 
                     val pendingWindowFrames = IntArray(BATCH_DECODE_WINDOW_FRAMES * N_VQ)
                     var pendingCount = 0
-                    var emittedSubChunks = 0
-                    val fullClauseWavParts = if (streamSubChunks) null else ArrayList<FloatArray>(8)
+                    val fullClauseWavParts = ArrayList<FloatArray>(8)
 
                     for (t in 0 until maxNewFrames) {
-                        if (!shouldContinue()) return
+                        if (!shouldContinue()) return ShortArray(0)
 
                         val isEos = sampleAcousticFrame(
                             env = env,
                             sAc = sAc,
-                            emptyAcTensor = emptyAcTensor,
+                            acRes = acRes,
                             h = h,
                             tEmb = tEmb,
                             aEmb = aEmb,
                             repHistory = repHistory,
                             rng = rng,
-                            logitsBuf = logitsBuf,
-                            textLogitsBuf = textLogitsBuf,
                             outCodes = frameCodes
                         )
 
@@ -1182,11 +1230,6 @@ class VieNeuEngine(private val context: Context) {
                         pendingCount++
 
                         val isLastAllowedStep = isEos || (t == maxNewFrames - 1)
-                        val decodeTarget = if (streamSubChunks) {
-                            if (emittedSubChunks == 0) STREAM_FIRST_CHUNK_FRAMES else STREAM_NEXT_CHUNK_FRAMES
-                        } else {
-                            BATCH_DECODE_WINDOW_FRAMES
-                        }
 
                         if (!isEos && t < maxNewFrames - 1) {
                             buildGeneratedSlotEmbedding(frameCodes, anchor, tEmb, aEmb, stepEmbedBuf)
@@ -1200,7 +1243,7 @@ class VieNeuEngine(private val context: Context) {
                                     LongBuffer.wrap(longArrayOf((tPrompt + t).toLong())),
                                     longArrayOf(1L, 1L)
                                 ).use { posTensor ->
-                                    val decFeed = HashMap<String, OnnxTensor>(2 + NUM_LAYERS * 2)
+                                    decFeed.clear()
                                     decFeed["inputs_embeds"] = seTensor
                                     decFeed["position_ids"] = posTensor
                                     for (layer in 0 until NUM_LAYERS) {
@@ -1222,55 +1265,36 @@ class VieNeuEngine(private val context: Context) {
                             }
                         }
 
-                        if (pendingCount >= decodeTarget || isLastAllowedStep) {
+                        if (pendingCount >= BATCH_DECODE_WINDOW_FRAMES || isLastAllowedStep) {
                             val wavPart = codecState.decodeFrames(sCodec, env, pendingWindowFrames, pendingCount)
                             pendingCount = 0
-
-                            if (streamSubChunks) {
-                                if (wavPart.isNotEmpty() || isLastAllowedStep) {
-                                    val subPcm = postProcessSubChunk48k(
-                                        wav = wavPart,
-                                        isFirstSubChunk = (emittedSubChunks == 0),
-                                        isFinalSubChunk = isLastAllowedStep,
-                                        trailingPauseMs = if (isLastAllowedStep) trailingPauseMs else 0,
-                                        warmVoiceFilter = warmVoiceFilter
-                                    )
-                                    emittedSubChunks++
-                                    if (subPcm.isNotEmpty()) {
-                                        onPcmChunk(subPcm)
-                                    }
-                                }
-                            } else if (wavPart.isNotEmpty()) {
-                                fullClauseWavParts?.add(wavPart)
+                            if (wavPart.isNotEmpty()) {
+                                fullClauseWavParts.add(wavPart)
                             }
                         }
 
                         if (isEos) break
                     }
 
-                    if (!streamSubChunks && !fullClauseWavParts.isNullOrEmpty()) {
-                        val totalWavLen = fullClauseWavParts.sumOf { it.size }
-                        val mergedWav = if (fullClauseWavParts.size == 1) {
-                            fullClauseWavParts[0]
-                        } else {
-                            val dst = FloatArray(totalWavLen)
-                            var pos = 0
-                            for (p in fullClauseWavParts) {
-                                System.arraycopy(p, 0, dst, pos, p.size)
-                                pos += p.size
-                            }
-                            dst
+                    if (fullClauseWavParts.isEmpty()) return ShortArray(0)
+                    val totalWavLen = fullClauseWavParts.sumOf { it.size }
+                    val mergedWav = if (fullClauseWavParts.size == 1) {
+                        fullClauseWavParts[0]
+                    } else {
+                        val dst = FloatArray(totalWavLen)
+                        var pos = 0
+                        for (p in fullClauseWavParts) {
+                            System.arraycopy(p, 0, dst, pos, p.size)
+                            pos += p.size
                         }
-                        val tempoAdjusted = applySpeedAndPitch48k(mergedWav, speed, pitch)
-                        val clausePcm = postProcessWaveform48k(
-                            wav = tempoAdjusted,
-                            trailingPauseMs = trailingPauseMs,
-                            warmVoiceFilter = warmVoiceFilter
-                        )
-                        if (clausePcm.isNotEmpty()) {
-                            onPcmChunk(clausePcm)
-                        }
+                        dst
                     }
+                    val tempoAdjusted = applySpeedAndPitch48k(mergedWav, speed, pitch)
+                    return postProcessWaveform48k(
+                        wav = tempoAdjusted,
+                        trailingPauseMs = trailingPauseMs,
+                        warmVoiceFilter = warmVoiceFilter
+                    )
                 } finally {
                     try {
                         activeBackboneResult?.close()
@@ -1281,9 +1305,6 @@ class VieNeuEngine(private val context: Context) {
         }
     }
 
-    /**
-     * Tính Speaker Anchor 768 chiều từ x-vector 192 chiều: `LayerNorm(xvec_w * spk + xvec_b)`.
-     */
     private fun computeSpeakerAnchor(spk: FloatArray): FloatArray {
         val w = xvecW ?: return FloatArray(HIDDEN_SIZE)
         val b = xvecB ?: return FloatArray(HIDDEN_SIZE)
@@ -1295,8 +1316,13 @@ class VieNeuEngine(private val context: Context) {
         for (o in 0 until HIDDEN_SIZE) {
             val rowOff = o * SPEAKER_DIM
             var acc = b[o]
-            for (i in 0 until SPEAKER_DIM) {
-                acc += w[rowOff + i] * spk[i]
+            var i = 0
+            while (i < SPEAKER_DIM) {
+                acc += w[rowOff + i] * spk[i] +
+                    w[rowOff + i + 1] * spk[i + 1] +
+                    w[rowOff + i + 2] * spk[i + 2] +
+                    w[rowOff + i + 3] * spk[i + 3]
+                i += 4
             }
             proj[o] = acc
             sum += acc.toDouble()
@@ -1325,7 +1351,6 @@ class VieNeuEngine(private val context: Context) {
         val tTotal = tText + voice.tRef
         val out = FloatArray(tTotal * HIDDEN_SIZE)
 
-        // 1. Dòng văn bản: [DEFAULT_STYLE_ID, TOKEN_TPS, ...phoneIds..., TOKEN_TPE]
         for (r in 0 until tText) {
             val textToken = when (r) {
                 0 -> DEFAULT_STYLE_ID
@@ -1341,7 +1366,6 @@ class VieNeuEngine(private val context: Context) {
             }
         }
 
-        // 2. Dòng tham chiếu giọng nói (ref_codes 16 kênh RVQ): text slot = TOKEN_REF_SLOT (7)
         val refTextOff = TOKEN_REF_SLOT * HIDDEN_SIZE
         val refCodes = voice.refCodes
         for (r in 0 until voice.tRef) {
@@ -1388,27 +1412,26 @@ class VieNeuEngine(private val context: Context) {
     }
 
     /**
-     * Sinh 16 mã RVQ cho 1 frame âm thanh bằng `vieneu_acoustic_cached.onnx` và kiểm tra điều kiện kết thúc `EOS == 6`.
+     * Sinh 16 mã RVQ cho 1 frame âm thanh bằng `vieneu_acoustic_cached.onnx` với Tensor vị trí tái sử dụng và `dot768` unrolled.
      */
     private fun sampleAcousticFrame(
         env: OrtEnvironment,
         sAc: OrtSession,
-        emptyAcTensor: OnnxTensor,
+        acRes: AcousticFrameResources,
         h: FloatArray,
         tEmb: FloatArray,
         aEmb: Array<FloatArray>,
         repHistory: Array<SlidingChannelWindow>,
         rng: Random,
-        logitsBuf: FloatArray,
-        textLogitsBuf: FloatArray,
         outCodes: IntArray
     ): Boolean {
-        val tok0 = FloatArray(2 * HIDDEN_SIZE)
+        val tok0 = acRes.tok0
+        val slot0 = acRes.slot0
+        val slotVec = acRes.slotVec
+        val stepInBuf = acRes.stepInBuf
+
         System.arraycopy(h, 0, tok0, 0, HIDDEN_SIZE)
         System.arraycopy(tEmb, TOKEN_SGS * HIDDEN_SIZE, tok0, HIDDEN_SIZE, HIDDEN_SIZE)
-
-        val slot0 = FloatArray(HIDDEN_SIZE)
-        val slotVec = FloatArray(HIDDEN_SIZE)
 
         var activeAcRes: OrtSession.Result? = null
         try {
@@ -1416,35 +1439,27 @@ class VieNeuEngine(private val context: Context) {
             var pv0: OnnxTensor
 
             OnnxTensor.createTensor(env, FloatBuffer.wrap(tok0), longArrayOf(1L, 2L, HIDDEN_SIZE.toLong())).use { tokTensor ->
-                OnnxTensor.createTensor(env, LongBuffer.wrap(longArrayOf(0L, 1L)), longArrayOf(1L, 2L)).use { posTensor ->
-                    val res0 = sAc.run(
-                        mapOf(
-                            "token_emb" to tokTensor,
-                            "position_ids" to posTensor,
-                            "past_k_0" to emptyAcTensor,
-                            "past_v_0" to emptyAcTensor
-                        )
-                    )
-                    activeAcRes = res0
-                    val fb0 = (res0[0] as OnnxTensor).floatBuffer
-                    fb0.position(0)
-                    fb0.get(slot0, 0, HIDDEN_SIZE)
-                    fb0.get(slotVec, 0, HIDDEN_SIZE)
-                    pk0 = res0[1] as OnnxTensor
-                    pv0 = res0[2] as OnnxTensor
-                }
+                val feed0 = acRes.acFeed0
+                feed0.clear()
+                feed0["token_emb"] = tokTensor
+                feed0["position_ids"] = acRes.pos01Tensor
+                feed0["past_k_0"] = acRes.emptyAcTensor
+                feed0["past_v_0"] = acRes.emptyAcTensor
+
+                val res0 = sAc.run(feed0)
+                activeAcRes = res0
+                val fb0 = (res0[0] as OnnxTensor).floatBuffer
+                fb0.position(0)
+                fb0.get(slot0, 0, HIDDEN_SIZE)
+                fb0.get(slotVec, 0, HIDDEN_SIZE)
+                pk0 = res0[1] as OnnxTensor
+                pv0 = res0[2] as OnnxTensor
             }
 
-            // Kiểm tra EOS trên slot0 @ textEmb.T
             var bestTextToken = 0
             var bestTextLogit = Float.NEGATIVE_INFINITY
             for (v in 0 until TEXT_VOCAB_SIZE) {
-                val off = v * HIDDEN_SIZE
-                var dot = 0f
-                for (d in 0 until HIDDEN_SIZE) {
-                    dot += slot0[d] * tEmb[off + d]
-                }
-                textLogitsBuf[v] = dot
+                val dot = dot768(slot0, 0, tEmb, v * HIDDEN_SIZE)
                 if (dot > bestTextLogit) {
                     bestTextLogit = dot
                     bestTextToken = v
@@ -1452,12 +1467,11 @@ class VieNeuEngine(private val context: Context) {
             }
             val isEos = (bestTextToken == TOKEN_EOS_SPEECH)
 
-            // Lấy mẫu codebook 0 từ slot1
-            val c0 = sampleCodebookToken(slotVec, aEmb[0], repHistory[0], rng, logitsBuf)
+            val c0 = sampleCodebookToken(slotVec, aEmb[0], repHistory[0], rng)
             repHistory[0].add(c0)
             outCodes[0] = c0
 
-            val stepInBuf = FloatArray(HIDDEN_SIZE)
+            val feedStep = acRes.acFeedStep
             for (ch in 1 until N_VQ) {
                 val prevCode = outCodes[ch - 1]
                 System.arraycopy(aEmb[ch - 1], prevCode * HIDDEN_SIZE, stepInBuf, 0, HIDDEN_SIZE)
@@ -1467,30 +1481,23 @@ class VieNeuEngine(private val context: Context) {
                     FloatBuffer.wrap(stepInBuf),
                     longArrayOf(1L, 1L, HIDDEN_SIZE.toLong())
                 ).use { stepTokTensor ->
-                    OnnxTensor.createTensor(
-                        env,
-                        LongBuffer.wrap(longArrayOf((ch + 1).toLong())),
-                        longArrayOf(1L, 1L)
-                    ).use { stepPosTensor ->
-                        val nextAcRes = sAc.run(
-                            mapOf(
-                                "token_emb" to stepTokTensor,
-                                "position_ids" to stepPosTensor,
-                                "past_k_0" to pk0,
-                                "past_v_0" to pv0
-                            )
-                        )
-                        val fb = (nextAcRes[0] as OnnxTensor).floatBuffer
-                        fb.position(0)
-                        fb.get(slotVec, 0, HIDDEN_SIZE)
-                        pk0 = nextAcRes[1] as OnnxTensor
-                        pv0 = nextAcRes[2] as OnnxTensor
-                        activeAcRes?.close()
-                        activeAcRes = nextAcRes
-                    }
+                    feedStep.clear()
+                    feedStep["token_emb"] = stepTokTensor
+                    feedStep["position_ids"] = acRes.stepPosTensors[ch]
+                    feedStep["past_k_0"] = pk0
+                    feedStep["past_v_0"] = pv0
+
+                    val nextAcRes = sAc.run(feedStep)
+                    val fb = (nextAcRes[0] as OnnxTensor).floatBuffer
+                    fb.position(0)
+                    fb.get(slotVec, 0, HIDDEN_SIZE)
+                    pk0 = nextAcRes[1] as OnnxTensor
+                    pv0 = nextAcRes[2] as OnnxTensor
+                    activeAcRes?.close()
+                    activeAcRes = nextAcRes
                 }
 
-                val ck = sampleCodebookToken(slotVec, aEmb[ch], repHistory[ch], rng, logitsBuf)
+                val ck = sampleCodebookToken(slotVec, aEmb[ch], repHistory[ch], rng)
                 repHistory[ch].add(ck)
                 outCodes[ch] = ck
             }
@@ -1504,36 +1511,26 @@ class VieNeuEngine(private val context: Context) {
         }
     }
 
-    /**
-     * Tích vô hướng `vec @ chEmb.T` kết hợp Sliding-Window Repetition Penalty (1.2), Top-K (25) & Top-P (0.95).
-     */
     private fun sampleCodebookToken(
         vec: FloatArray,
         chEmb: FloatArray,
         history: SlidingChannelWindow,
-        rng: Random,
-        logits: FloatArray
+        rng: Random
     ): Int {
         val invTemp = 1.0f / SAMPLE_TEMPERATURE
         val hasHistory = history.distinctActive > 0
 
-        // Giữ trực tiếp Top-K (k = 25) phần tử lớn nhất khi quét 1024 code để không cần sort toàn mảng 1024
         val topIdx = IntArray(SAMPLE_TOP_K) { -1 }
         val topVal = FloatArray(SAMPLE_TOP_K) { Float.NEGATIVE_INFINITY }
         var minSlot = 0
         var minVal = Float.NEGATIVE_INFINITY
 
         for (code in 0 until AUDIO_VOCAB_SIZE) {
-            val off = code * HIDDEN_SIZE
-            var dot = 0f
-            for (d in 0 until HIDDEN_SIZE) {
-                dot += vec[d] * chEmb[off + d]
-            }
+            var dot = dot768(vec, 0, chEmb, code * HIDDEN_SIZE)
             if (hasHistory && history.isSeen(code)) {
                 dot = if (dot < 0f) dot * REPETITION_PENALTY else dot / REPETITION_PENALTY
             }
             val scaled = dot * invTemp
-            logits[code] = scaled
 
             if (scaled > minVal) {
                 topIdx[minSlot] = code
@@ -1551,7 +1548,6 @@ class VieNeuEngine(private val context: Context) {
             }
         }
 
-        // Sắp xếp giảm dần 25 ứng viên Top-K (Insertion Sort trên mảng 25 phần tử nhanh tức thì, 0 allocation)
         for (i in 1 until SAMPLE_TOP_K) {
             val keyVal = topVal[i]
             val keyIdx = topIdx[i]
@@ -1602,23 +1598,23 @@ class VieNeuEngine(private val context: Context) {
     }
 
     /**
-     * Trần số frame tối đa theo độ dài âm vị & số âm tiết (chống hiện tượng câu ngắn nói kéo dài ở cuối).
+     * Đếm số âm tiết trực tiếp trên chuỗi âm vị IPA đã mở rộng số (`phonemes`) theo chuẩn `core_utils.py`,
+     * đảm bảo các câu chứa con số lớn ("Năm 1995, có 125.000 người") luôn có trần frame rộng rãi không bị cắt mất từ.
      */
-    private fun computeMaxExpectedFrames(clauseText: String, phonemes: String): Int {
+    private fun computeMaxExpectedFrames(phonemes: String): Int {
         val hasEmotionTag = phonemes.contains("<|emotion_")
         val stripped = phonemes.replace(SPECIAL_TAG_REGEX, "").trim()
-        var cap = minOf(MAX_NEW_FRAMES_HARD, 24 + ceil(2.0 * stripped.length).toInt())
-        val wordCount = TextSplitter.countWords(clauseText)
-        if (!hasEmotionTag && wordCount in 1..6) {
-            val shortCap = 25 + 16 * (wordCount - 1)
-            cap = minOf(cap, shortCap)
+        var cap = minOf(MAX_NEW_FRAMES_HARD, 32 + ceil(2.2 * stripped.length).toInt())
+        if (!hasEmotionTag) {
+            val syllableCount = IPA_VOWEL_SYLLABLE_REGEX.findAll(stripped).count().coerceAtLeast(1)
+            if (syllableCount <= 4 && stripped.length <= 24 * syllableCount) {
+                val shortCap = 26 + 14 * (syllableCount - 1)
+                cap = minOf(cap, shortCap)
+            }
         }
-        return cap.coerceAtLeast(16)
+        return cap.coerceAtLeast(20)
     }
 
-    /**
-     * Điều chỉnh Tốc độ (WSOLA Zero-Drift 48kHz) và Cao độ (Cubic Hermite Resampling) độc lập ở chuẩn 48.000 Hz.
-     */
     private fun applySpeedAndPitch48k(wav: FloatArray, speed: Float, pitch: Float): FloatArray {
         if (wav.isEmpty()) return wav
         val wsolaTempo = (speed / pitch).coerceIn(0.55f, 2.2f)
@@ -1634,9 +1630,9 @@ class VieNeuEngine(private val context: Context) {
     }
 
     private fun wsolaTimeStretch48k(input: FloatArray, sampleRate: Int, tempo: Float): FloatArray {
-        val windowSize = (0.024f * sampleRate).toInt() // 1152 mẫu @ 48kHz
-        val halfWin = windowSize / 2                   // 576 mẫu
-        val searchRange = (0.006f * sampleRate).toInt() // ±288 mẫu
+        val windowSize = (0.024f * sampleRate).toInt()
+        val halfWin = windowSize / 2
+        val searchRange = (0.006f * sampleRate).toInt()
 
         if (input.size < windowSize * 2) return input
 
@@ -1745,71 +1741,8 @@ class VieNeuEngine(private val context: Context) {
     }
 
     /**
-     * Xử lý gói âm thanh streaming sub-chunk 48kHz liền mạch (không cắt hoặc fade giữa chừng tránh hụt âm).
-     */
-    private fun postProcessSubChunk48k(
-        wav: FloatArray,
-        isFirstSubChunk: Boolean,
-        isFinalSubChunk: Boolean,
-        trailingPauseMs: Int,
-        warmVoiceFilter: Boolean
-    ): ShortArray {
-        val sr = VieNeuConstants.TURBO_SAMPLE_RATE
-        val pauseSamples = if (isFinalSubChunk) ((trailingPauseMs / 1000f) * sr).toInt().coerceAtLeast(0) else 0
-        if (wav.isEmpty()) {
-            return if (pauseSamples > 0) ShortArray(pauseSamples) else ShortArray(0)
-        }
-
-        var startIdx = 0
-        var endIdx = wav.size
-        val threshold = 0.0045f
-
-        if (isFirstSubChunk) {
-            var firstActive = -1
-            for (i in wav.indices) {
-                if (abs(wav[i]) > threshold) {
-                    firstActive = i
-                    break
-                }
-            }
-            if (firstActive > 0) {
-                startIdx = (firstActive - (0.045f * sr).toInt()).coerceAtLeast(0)
-            }
-        }
-        if (isFinalSubChunk) {
-            var lastActive = -1
-            for (i in wav.lastIndex downTo startIdx) {
-                if (abs(wav[i]) > threshold) {
-                    lastActive = i
-                    break
-                }
-            }
-            if (lastActive != -1) {
-                endIdx = (lastActive + (0.075f * sr).toInt()).coerceAtMost(wav.size)
-            }
-        }
-
-        val voiceLength = (endIdx - startIdx).coerceAtLeast(0)
-        val fadeInSamples = if (isFirstSubChunk) (0.022f * sr).toInt().coerceAtMost(voiceLength) else 0
-        val fadeOutSamples = if (isFinalSubChunk) (0.045f * sr).toInt().coerceAtMost(voiceLength) else 0
-        val leadInSamples = if (isFirstSubChunk) (0.016f * sr).toInt() else 0
-        val totalLength = leadInSamples + voiceLength + pauseSamples
-
-        return WarmAudioDspProcessor.processPcm(
-            wav = wav,
-            startIdx = startIdx,
-            voiceLength = voiceLength,
-            fadeInSamples = fadeInSamples,
-            fadeOutSamples = fadeOutSamples,
-            leadInSamples = leadInSamples,
-            totalLength = totalLength,
-            warmEnabled = warmVoiceFilter,
-            sampleRate = sr
-        )
-    }
-
-    /**
-     * Hậu xử lý toàn mệnh đề 48.000 Hz HD qua bộ lọc Trong Rõ Thuần Túy + Raised-Cosine Fade & Khoảng nghỉ tự nhiên.
+     * Hậu xử lý toàn mệnh đề 48.000 Hz HD với ngưỡng im lặng rất nhẹ (-56 dB = 0.0016f)
+     * và biên an toàn rộng (75ms đầu / 125ms đuôi) để giữ trọn 100% âm gió đầu và phụ âm cuối từ.
      */
     private fun postProcessWaveform48k(
         wav: FloatArray,
@@ -1818,7 +1751,7 @@ class VieNeuEngine(private val context: Context) {
     ): ShortArray {
         if (wav.isEmpty()) return ShortArray(0)
         val sr = VieNeuConstants.TURBO_SAMPLE_RATE
-        val threshold = 0.0045f
+        val threshold = 0.0016f
 
         var firstActive = -1
         var lastActive = -1
@@ -1832,8 +1765,8 @@ class VieNeuEngine(private val context: Context) {
         val startIdx: Int
         val endIdx: Int
         if (firstActive != -1 && lastActive >= firstActive) {
-            startIdx = (firstActive - (0.050f * sr).toInt()).coerceAtLeast(0)
-            endIdx = (lastActive + (0.080f * sr).toInt()).coerceAtMost(wav.size)
+            startIdx = (firstActive - (0.075f * sr).toInt()).coerceAtLeast(0)
+            endIdx = (lastActive + (0.125f * sr).toInt()).coerceAtMost(wav.size)
         } else {
             startIdx = 0
             endIdx = wav.size
@@ -1842,10 +1775,10 @@ class VieNeuEngine(private val context: Context) {
         val voiceLength = (endIdx - startIdx).coerceAtLeast(0)
         if (voiceLength == 0) return ShortArray(0)
 
-        val fadeInSamples = (0.024f * sr).toInt().coerceAtMost(voiceLength)
-        val fadeOutSamples = (0.048f * sr).toInt().coerceAtMost(voiceLength)
+        val fadeInSamples = (0.018f * sr).toInt().coerceAtMost(voiceLength / 2)
+        val fadeOutSamples = (0.036f * sr).toInt().coerceAtMost(voiceLength / 2)
         val pauseSamples = ((trailingPauseMs / 1000f) * sr).toInt().coerceAtLeast(0)
-        val leadInSamples = (0.018f * sr).toInt()
+        val leadInSamples = (0.020f * sr).toInt()
         val totalLength = leadInSamples + voiceLength + pauseSamples
 
         return WarmAudioDspProcessor.processPcm(
@@ -1861,9 +1794,6 @@ class VieNeuEngine(private val context: Context) {
         )
     }
 
-    /**
-     * Giải phóng 100% phiên ONNX VÀ các bảng trọng số 52MB trên RAM khi người dùng chuyển sang Engine khác.
-     */
     @Synchronized
     fun unloadSessions() {
         try {

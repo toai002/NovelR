@@ -162,20 +162,20 @@ class VietnameseG2P(private val context: Context) {
             "ackerman" to "ˈækɚmən"
         )
 
-        // Ánh xạ thanh điệu trên nguyên âm tiếng Việt -> số thanh sea_g2p (2: huyền, 3: sắc, 4: hỏi, 5: ngã, 6: nặng)
+        // Ánh xạ thanh điệu trên nguyên âm tiếng Việt -> ký hiệu thanh chuẩn sea_g2p (2: huyền, ɜ: sắc, 4: hỏi, 5: ngã, 6: nặng)
         private val VOWEL_TONE_MAP = mapOf(
-            'à' to ('a' to "2"), 'á' to ('a' to "3"), 'ả' to ('a' to "4"), 'ã' to ('a' to "5"), 'ạ' to ('a' to "6"),
-            'ằ' to ('ă' to "2"), 'ắ' to ('ă' to "3"), 'ẳ' to ('ă' to "4"), 'ẵ' to ('ă' to "5"), 'ặ' to ('ă' to "6"),
-            'ầ' to ('â' to "2"), 'ấ' to ('â' to "3"), 'ẩ' to ('â' to "4"), 'ẫ' to ('â' to "5"), 'ậ' to ('â' to "6"),
-            'è' to ('e' to "2"), 'é' to ('e' to "3"), 'ẻ' to ('e' to "4"), 'ẽ' to ('e' to "5"), 'ẹ' to ('e' to "6"),
-            'ề' to ('ê' to "2"), 'ế' to ('ê' to "3"), 'ể' to ('ê' to "4"), 'ễ' to ('ê' to "5"), 'ệ' to ('ê' to "6"),
-            'ì' to ('i' to "2"), 'í' to ('i' to "3"), 'ỉ' to ('i' to "4"), 'ĩ' to ('i' to "5"), 'ị' to ('i' to "6"),
-            'ò' to ('o' to "2"), 'ó' to ('o' to "3"), 'ỏ' to ('o' to "4"), 'õ' to ('o' to "5"), 'ọ' to ('o' to "6"),
-            'ồ' to ('ô' to "2"), 'ố' to ('ô' to "3"), 'ổ' to ('ô' to "4"), 'ỗ' to ('ô' to "5"), 'ộ' to ('ô' to "6"),
-            'ờ' to ('ơ' to "2"), 'ớ' to ('ơ' to "3"), 'ở' to ('ơ' to "4"), 'ỡ' to ('ơ' to "5"), 'ợ' to ('ơ' to "6"),
-            'ù' to ('u' to "2"), 'ú' to ('u' to "3"), 'ủ' to ('u' to "4"), 'ũ' to ('u' to "5"), 'ụ' to ('u' to "6"),
-            'ừ' to ('ư' to "2"), 'ứ' to ('ư' to "3"), 'ử' to ('ư' to "4"), 'ữ' to ('ư' to "5"), 'ự' to ('ư' to "6"),
-            'ỳ' to ('y' to "2"), 'ý' to ('y' to "3"), 'ỷ' to ('y' to "4"), 'ỹ' to ('y' to "5"), 'ỵ' to ('y' to "6")
+            'à' to ('a' to "2"), 'á' to ('a' to "ɜ"), 'ả' to ('a' to "4"), 'ã' to ('a' to "5"), 'ạ' to ('a' to "6"),
+            'ằ' to ('ă' to "2"), 'ắ' to ('ă' to "ɜ"), 'ẳ' to ('ă' to "4"), 'ẵ' to ('ă' to "5"), 'ặ' to ('ă' to "6"),
+            'ầ' to ('â' to "2"), 'ấ' to ('â' to "ɜ"), 'ẩ' to ('â' to "4"), 'ẫ' to ('â' to "5"), 'ậ' to ('â' to "6"),
+            'è' to ('e' to "2"), 'é' to ('e' to "ɜ"), 'ẻ' to ('e' to "4"), 'ẽ' to ('e' to "5"), 'ẹ' to ('e' to "6"),
+            'ề' to ('ê' to "2"), 'ế' to ('ê' to "ɜ"), 'ể' to ('ê' to "4"), 'ễ' to ('ê' to "5"), 'ệ' to ('ê' to "6"),
+            'ì' to ('i' to "2"), 'í' to ('i' to "ɜ"), 'ỉ' to ('i' to "4"), 'ĩ' to ('i' to "5"), 'ị' to ('i' to "6"),
+            'ò' to ('o' to "2"), 'ó' to ('o' to "ɜ"), 'ỏ' to ('o' to "4"), 'õ' to ('o' to "5"), 'ọ' to ('o' to "6"),
+            'ồ' to ('ô' to "2"), 'ố' to ('ô' to "ɜ"), 'ổ' to ('ô' to "4"), 'ỗ' to ('ô' to "5"), 'ộ' to ('ô' to "6"),
+            'ờ' to ('ơ' to "2"), 'ớ' to ('ơ' to "ɜ"), 'ở' to ('ơ' to "4"), 'ỡ' to ('ơ' to "5"), 'ợ' to ('ơ' to "6"),
+            'ù' to ('u' to "2"), 'ú' to ('u' to "ɜ"), 'ủ' to ('u' to "4"), 'ũ' to ('u' to "5"), 'ụ' to ('u' to "6"),
+            'ừ' to ('ư' to "2"), 'ứ' to ('ư' to "ɜ"), 'ử' to ('ư' to "4"), 'ữ' to ('ư' to "5"), 'ự' to ('ư' to "6"),
+            'ỳ' to ('y' to "2"), 'ý' to ('y' to "ɜ"), 'ỷ' to ('y' to "4"), 'ỹ' to ('y' to "5"), 'ỵ' to ('y' to "6")
         )
 
         // Phụ âm đầu Tiếng Việt khớp 100% với bảng vocab của config.json
@@ -209,11 +209,18 @@ class VietnameseG2P(private val context: Context) {
             "t" to "t"
         )
 
-        // Nguyên âm Tiếng Việt khớp 100% với bảng vocab của config.json ('y' là âm 'ư' trong sea_g2p)
+        // Nguyên âm & vần ghép Tiếng Việt khớp 100% với sea_g2p ('y' là âm 'ư' trong sea_g2p)
         private val VOWEL_IPA = mapOf(
+            "iêu" to "iɛw", "yêu" to "iɛw",
+            "ươi" to "yəj", "ươu" to "yəw",
+            "uôi" to "uəj", "oai" to "waːj", "oay" to "waj", "uây" to "wəɪ",
             "iê" to "iə", "yê" to "iə", "ia" to "iə", "ya" to "iə",
             "ươ" to "yə", "ưa" to "yə",
             "uô" to "uə", "ua" to "uə",
+            "oa" to "waː", "oă" to "wa", "oe" to "wɛ", "uy" to "wi", "uê" to "we", "uơ" to "wəː",
+            "ai" to "aːj", "ao" to "aːw", "au" to "aw", "ay" to "aj", "âu" to "əw", "ây" to "əɪ",
+            "eo" to "ɛw", "êu" to "ew", "iu" to "iw", "oi" to "ɔj", "ôi" to "oj", "ơi" to "əːj",
+            "ui" to "uj", "ưi" to "yj", "ưu" to "yw",
             "oo" to "ɔː",
             "a" to "aː",
             "ă" to "a",
@@ -228,6 +235,48 @@ class VietnameseG2P(private val context: Context) {
             "u" to "u",
             "ư" to "y"
         )
+
+        private val ACRONYM_WORDS = mapOf(
+            "b" to "bê", "c" to "xê", "d" to "đê", "f" to "ép", "g" to "gờ",
+            "h" to "hát", "j" to "giây", "k" to "ca", "l" to "lờ", "m" to "mờ",
+            "n" to "nờ", "p" to "pê", "q" to "quy", "r" to "rờ", "s" to "ét",
+            "t" to "tê", "v" to "vê", "w" to "đắp liu", "x" to "ích", "z" to "dét",
+            "txt" to "tê ích tê",
+            "pdf" to "pê đê ép",
+            "doc" to "đốc",
+            "docx" to "đốc ích",
+            "epub" to "i pắp",
+            "vip" to "víp",
+            "npc" to "en pi xi",
+            "hp" to "hát pê",
+            "mp" to "em pê",
+            "pk" to "pê ca",
+            "lv" to "cấp",
+            "exp" to "kinh nghiệm",
+            "mc" to "em xi",
+            "tv" to "ti vi",
+            "ceo" to "xi i ô",
+            "usb" to "u ét bê",
+            "wifi" to "oai phai",
+            "app" to "áp",
+            "km" to "ki lô mét",
+            "kg" to "ki lô gam",
+            "cm" to "xăng ti mét",
+            "mm" to "mi li mét",
+            "ml" to "mi li lít"
+        )
+
+        private val REGEX_THOUSANDS_DOT = Regex("""\b(\d{1,3})(?:\.(\d{3}))+\b""")
+        private val REGEX_DECIMAL_NUMBER = Regex("""\b(\d+)[,.](\d+)\b""")
+        private val REGEX_TIME_HM = Regex("""\b(\d{1,2})[hH](\d{1,2})\b""")
+        private val REGEX_TIME_H = Regex("""\b(\d{1,2})[hH]\b""")
+        private val REGEX_MULTI_UNIT = Regex("""\b(\d+)\s*(km|kg|cm|mm|ml|gb|mb|kb)(?=$|[\s,.;:!?)"'”’\]])""", RegexOption.IGNORE_CASE)
+        private val REGEX_SHORT_LOWER_UNIT = Regex("""\b(\d+)(m|g|s)(?=$|[\s,.;:!?)"'”’\]])""")
+        private val REGEX_DIGIT_TO_LETTER = Regex("""(\d)([\p{L}])""")
+        private val REGEX_LETTER_TO_DIGIT = Regex("""([\p{L}])(\d)""")
+        private val REGEX_ELLIPSIS_MID = Regex("""(?:\.{2,}|…+)\s*(?=[\p{L}\d"“‘'(\[])""")
+        private val REGEX_ELLIPSIS_END = Regex("""(?:\.{2,}|…+)""")
+        private val REGEX_IPA_CODA_TAIL = Regex("""(t̪|ŋ|ɲ|m|n|p|t|c|k|j|w)$""")
 
         private val CODA_IPA = listOf(
             "ng" to "ŋ",
@@ -316,16 +365,19 @@ class VietnameseG2P(private val context: Context) {
         text = REGEX_OK.replace(text, "ô kê")
         text = REGEX_ALO.replace(text, "a lô")
 
-        // 2. Xử lý sở hữu cách Tiếng Anh trên tên nhân vật (ví dụ: "Arthur's" -> "Arthur 's")
+        // 2. Xử lý sở hữu cách Tiếng Anh trên tên nhân vật (ví dụ: "Arthur's" -> "Arthur_possessive_s")
         text = text.replace(Regex("""([A-Za-z]+)['’]s\b"""), "$1_possessive_s")
 
-        // 3. Chuyển đổi số thành chữ tiếng Việt
+        // 3. Chuẩn hóa số hàng nghìn có dấu chấm (10.000 -> 10000), số thập phân (3,5 -> 3 phẩy 5),
+        //    giờ giấc (8h30 -> 8 giờ 30 phút), đơn vị đo (500m, 70kg, 50%) và tách số dính chữ (5G, 3D, lv10)
+        //    để KHÔNG BAO GIỜ bị mất số hoặc sinh dấu chấm giả giữa câu!
+        text = normalizeNumbersAndUnits(text)
         text = expandNumbersInText(text)
 
-        // 4. Chuẩn hóa dấu câu phổ biến
+        // 4. Chuẩn hóa dấu lửng & dấu câu: dấu "..." giữa câu đổi thành "," (nghỉ ngập ngừng tự nhiên), cuối câu mới thành "."
+        text = REGEX_ELLIPSIS_MID.replace(text, ", ")
+        text = REGEX_ELLIPSIS_END.replace(text, ".")
         text = text
-            .replace("…", ".")
-            .replace("...", ".")
             .replace("–", ",")
             .replace("—", ",")
             .replace("-", " ")
@@ -402,6 +454,13 @@ class VietnameseG2P(private val context: Context) {
      */
     internal fun resolveSingleWordIpa(lowerWord: String, dict: Map<String, String>): String {
         if (lowerWord.isEmpty()) return ""
+
+        // 0. Từ viết tắt không nguyên âm phổ biến (TXT, VIP, NPC, HP, MP, TV...) -> đọc rõ từng chữ
+        ACRONYM_WORDS[lowerWord]?.let { expanded ->
+            return expanded.split(' ')
+                .mapNotNull { part -> dict[part] ?: fallbackVietnameseSyllableToIpa(part, dict).takeIf { it.isNotBlank() } }
+                .joinToString(" ")
+        }
 
         // 1. Tra trực tiếp trong từ điển 56.000 từ Việt - Anh
         dict[lowerWord]?.let { return it }
@@ -606,11 +665,61 @@ class VietnameseG2P(private val context: Context) {
         return tokens
     }
 
+    internal fun normalizeNumbersAndUnits(raw: String): String {
+        var s = raw
+        // Gộp dấu chấm phân tách hàng nghìn kiểu Việt Nam: "10.000" -> "10000", "1.250.000" -> "1250000"
+        s = REGEX_THOUSANDS_DOT.replace(s) { m -> m.value.replace(".", "") }
+        // Giờ phút: "8h30" -> "8 giờ 30 phút", "19h" -> "19 giờ"
+        s = REGEX_TIME_HM.replace(s) { m -> "${m.groupValues[1]} giờ ${m.groupValues[2]} phút" }
+        s = REGEX_TIME_H.replace(s) { m -> "${m.groupValues[1]} giờ" }
+        // Số thập phân: "3,5" hoặc "3.5" -> "3 phẩy 5"
+        s = REGEX_DECIMAL_NUMBER.replace(s) { m -> "${m.groupValues[1]} phẩy ${m.groupValues[2]}" }
+        // Số kèm đơn vị đo (2+ chữ cái như km, kg, gb...; hoặc chữ thường dính liền 500m, 200g, 3s để không nhầm với 5G / 3M)
+        s = REGEX_MULTI_UNIT.replace(s) { m ->
+            val numPart = m.groupValues[1]
+            val unitWord = when (m.groupValues[2].lowercase()) {
+                "km" -> "ki lô mét"
+                "kg" -> "ki lô gam"
+                "cm" -> "xăng ti mét"
+                "mm" -> "mi li mét"
+                "ml" -> "mi li lít"
+                "gb" -> "ghi ga bai"
+                "mb" -> "mê ga bai"
+                "kb" -> "ki lô bai"
+                else -> m.groupValues[2]
+            }
+            "$numPart $unitWord"
+        }
+        s = REGEX_SHORT_LOWER_UNIT.replace(s) { m ->
+            val numPart = m.groupValues[1]
+            val unitWord = when (m.groupValues[2]) {
+                "m" -> "mét"
+                "g" -> "gam"
+                "s" -> "giây"
+                else -> m.groupValues[2]
+            }
+            "$numPart $unitWord"
+        }
+        s = s.replace("%", " phần trăm ")
+        // Tách mọi chữ số còn dính liền chữ cái ("5G" -> "5 G", "3D" -> "3 D", "lv10" -> "lv 10") để không bao giờ bị bỏ sót số
+        s = REGEX_DIGIT_TO_LETTER.replace(s, "$1 $2")
+        s = REGEX_LETTER_TO_DIGIT.replace(s, "$1 $2")
+        return s
+    }
+
     internal fun expandNumbersInText(text: String): String {
-        val numberRegex = Regex("""\b\d{1,9}\b""")
+        val numberRegex = Regex("""\b\d+\b""")
         return numberRegex.replace(text) { matchResult ->
-            val num = matchResult.value.toLongOrNull()
-            if (num != null) numberToVietnameseWords(num) else matchResult.value
+            val rawDigits = matchResult.value
+            val trimmedLeadingZeros = rawDigits.trimStart('0')
+            if (trimmedLeadingZeros.isEmpty()) {
+                "không"
+            } else if (trimmedLeadingZeros.length <= 12) {
+                val num = trimmedLeadingZeros.toLongOrNull()
+                if (num != null) numberToVietnameseWords(num) else rawDigits.map { DIGIT_WORDS[it - '0'] }.joinToString(" ")
+            } else {
+                rawDigits.map { DIGIT_WORDS[it - '0'] }.joinToString(" ")
+            }
         }
     }
 
@@ -619,18 +728,22 @@ class VietnameseG2P(private val context: Context) {
         if (n < 0L) return "âm " + numberToVietnameseWords(-n)
 
         val parts = ArrayList<String>()
-        val millions = (n / 1_000_000L).toInt()
+        val billions = (n / 1_000_000_000L).toInt()
+        val millions = ((n % 1_000_000_000L) / 1_000_000L).toInt()
         val thousands = ((n % 1_000_000L) / 1_000L).toInt()
         val remainder = (n % 1_000L).toInt()
 
+        if (billions > 0) {
+            parts.add(readThreeDigits(billions, fullHundred = false) + " tỷ")
+        }
         if (millions > 0) {
-            parts.add(readThreeDigits(millions, fullHundred = false) + " triệu")
+            parts.add(readThreeDigits(millions, fullHundred = billions > 0) + " triệu")
         }
         if (thousands > 0) {
-            parts.add(readThreeDigits(thousands, fullHundred = millions > 0) + " nghìn")
+            parts.add(readThreeDigits(thousands, fullHundred = billions > 0 || millions > 0) + " nghìn")
         }
         if (remainder > 0) {
-            parts.add(readThreeDigits(remainder, fullHundred = millions > 0 || thousands > 0))
+            parts.add(readThreeDigits(remainder, fullHundred = billions > 0 || millions > 0 || thousands > 0))
         }
         return parts.joinToString(" ")
     }
@@ -690,7 +803,13 @@ class VietnameseG2P(private val context: Context) {
         val baseWord = baseBuilder.toString()
 
         dict[baseWord]?.let { basePh ->
-            return if (tone.isEmpty()) basePh else basePh + tone
+            if (tone.isEmpty()) return basePh
+            val codaMatch = REGEX_IPA_CODA_TAIL.find(basePh)
+            return if (codaMatch != null) {
+                basePh.substring(0, codaMatch.range.first) + tone + codaMatch.value
+            } else {
+                basePh + tone
+            }
         }
 
         var rest = baseWord

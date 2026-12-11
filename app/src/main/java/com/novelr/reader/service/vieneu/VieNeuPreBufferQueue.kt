@@ -60,6 +60,7 @@ class VieNeuPreBufferQueue(
 
     private val audioCache = ConcurrentHashMap<Int, ShortArray>()
     private val inFlightEdgeJobs = ConcurrentHashMap<Int, Deferred<ShortArray>>()
+    private val inFlightOnDeviceJobs = ConcurrentHashMap<Int, Deferred<ShortArray>>()
     private val edgePrefetchSemaphore = Semaphore(EDGE_PARALLEL_PREFETCH_CONCURRENCY)
 
     private val _prebufferedIndices = MutableStateFlow<Set<Int>>(emptySet())
@@ -195,8 +196,42 @@ class VieNeuPreBufferQueue(
             }
         }
 
-        // 3. Đường chạy cho bộ máy ONNX Offline trên CPU (Piper VITS & VieNeu AI)
+        // 3. Đường chạy cho bộ máy ONNX Offline trên CPU (Piper VITS & VieNeu v3 Turbo 48kHz):
+        //    Nếu câu kế tiếp đang được tiến trình prefetch ngầm tổng hợp dở dang (vd: đã xong 70%),
+        //    TUYỆT ĐỐI KHÔNG hủy bỏ công sức CPU đó mà chờ nối tiếp kết quả để phát ngay không khựng!
+        inFlightOnDeviceJobs[index]?.let { existingOnDevice ->
+            if (existingOnDevice.isActive) {
+                _isSynthesizing.value = true
+                try {
+                    val awaited = existingOnDevice.await()
+                    if (awaited.isNotEmpty()) {
+                        audioCache[index] = awaited
+                        updateBufferedIndices()
+                        onClauseReady(awaited)
+                        evictOutsideWindow(index, lookahead)
+                        triggerPrefetch(index + 1, sentences, settings)
+                        return awaited
+                    }
+                } catch (_: CancellationException) {
+                    throw CancellationException()
+                } catch (_: Exception) {
+                    // Nếu job ngầm lỗi thì chuyển xuống tổng hợp trực tiếp bên dưới
+                } finally {
+                    _isSynthesizing.value = inFlightOnDeviceJobs.isNotEmpty()
+                }
+            }
+        }
+
+        // Chỉ hủy prefetch ngầm nếu nó đang tính một câu khác (ví dụ khi người dùng nhảy cóc sang đoạn xa)
         currentPrefetchJob?.cancel()
+        inFlightOnDeviceJobs.entries.removeIf { (k, job) ->
+            if (k != index) {
+                job.cancel()
+                true
+            } else {
+                false
+            }
+        }
 
         _isSynthesizing.value = true
         val pcm = try {
@@ -239,7 +274,7 @@ class VieNeuPreBufferQueue(
                 }
             }
         } finally {
-            _isSynthesizing.value = false
+            _isSynthesizing.value = inFlightOnDeviceJobs.isNotEmpty()
         }
 
         evictOutsideWindow(index, lookahead)
@@ -340,17 +375,26 @@ class VieNeuPreBufferQueue(
             return
         }
 
-        // Prefetch tuần tự cho ONNX Offline (Piper / VieNeu)
+        // Prefetch tuần tự cho ONNX Offline (Piper / VieNeu) có lưu Deferred theo chỉ số câu để tái sử dụng mượt mà
+        if (currentPrefetchJob?.isActive == true && inFlightOnDeviceJobs.keys.any { it in startIndex until endIndex }) {
+            return
+        }
         currentPrefetchJob?.cancel()
         currentPrefetchJob = scope.launch(Dispatchers.Default) {
             for (idx in startIndex until endIndex) {
                 if (!isActive) break
                 if (audioCache.containsKey(idx)) continue
+                val existing = inFlightOnDeviceJobs[idx]
+                if (existing != null && existing.isActive) {
+                    try {
+                        existing.await()
+                    } catch (_: Exception) {}
+                    continue
+                }
 
                 val sentence = sentences.getOrNull(idx) ?: continue
-                try {
-                    _isSynthesizing.value = true
-                    val pcm = onDeviceCpuMutex.withLock {
+                val deferred = async(Dispatchers.Default) {
+                    onDeviceCpuMutex.withLock {
                         audioCache[idx] ?: when (settings.engineType) {
                             TtsEngineType.PIPER_ON_DEVICE -> {
                                 piperEngine.synthesize(
@@ -376,17 +420,24 @@ class VieNeuPreBufferQueue(
                             }
                         }
                     }
+                }
+                inFlightOnDeviceJobs[idx] = deferred
+                try {
+                    _isSynthesizing.value = true
+                    val pcm = deferred.await()
                     if (isActive && pcm.isNotEmpty()) {
                         audioCache[idx] = pcm
                         updateBufferedIndices()
                         Log.d(TAG, "Đã render trước xong câu $idx (${pcm.size} mẫu)")
                     }
                 } catch (_: CancellationException) {
+                    deferred.cancel()
                     break
                 } catch (e: Exception) {
                     Log.e(TAG, "Lỗi khi prefetch câu $idx: ${e.message}")
                 } finally {
-                    _isSynthesizing.value = false
+                    inFlightOnDeviceJobs.remove(idx)
+                    _isSynthesizing.value = inFlightOnDeviceJobs.isNotEmpty()
                 }
             }
         }
@@ -403,6 +454,15 @@ class VieNeuPreBufferQueue(
             if (entry.key < minKeep || entry.key > maxKeep) {
                 entry.value.cancel()
                 jobIter.remove()
+            }
+        }
+
+        val onDeviceIter = inFlightOnDeviceJobs.entries.iterator()
+        while (onDeviceIter.hasNext()) {
+            val entry = onDeviceIter.next()
+            if (entry.key < minKeep || entry.key > maxKeep) {
+                entry.value.cancel()
+                onDeviceIter.remove()
             }
         }
 
@@ -425,6 +485,8 @@ class VieNeuPreBufferQueue(
         currentPrefetchJob = null
         inFlightEdgeJobs.values.forEach { it.cancel() }
         inFlightEdgeJobs.clear()
+        inFlightOnDeviceJobs.values.forEach { it.cancel() }
+        inFlightOnDeviceJobs.clear()
         audioCache.clear()
         _isSynthesizing.value = false
         updateBufferedIndices()
