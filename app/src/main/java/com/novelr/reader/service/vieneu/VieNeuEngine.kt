@@ -592,10 +592,12 @@ class VieNeuEngine(private val context: Context) {
             ortEnv = env
 
             val cores = Runtime.getRuntime().availableProcessors()
-            // 1. Cụm luồng nhanh (2–3 nhân Prime/Big xung nhịp cao nhất) cho các mạng bước nhỏ 1x1x768 chạy lặp ~1.600 lần/câu
-            val fastStepThreads = if (cores >= 8) 3 else 2
-            // 2. Cụm luồng rộng (4–6 nhân lớn + XNNPACK) cho mạng tính theo lô nhiều frame (Prefill & MOSS 48kHz Codec)
-            val heavyBatchThreads = (cores - 2).coerceIn(4, 6)
+            // Chế độ Eco Mát Máy (v2.5.3):
+            // - Gỡ bỏ XNNPACK spin-pool trùng lặp (tránh 8–12 luồng quay vòng gây nóng máy).
+            // - Giới hạn 2 luồng cho các bước nhỏ lặp nhiều (acoustic, decode_step, 17 heads) và 2–3 luồng cho Prefill/Codec,
+            //   tắt hoàn toàn allow_spinning để CPU chạy trong vùng điện năng tối ưu mà tốc độ vẫn giữ nguyên mượt mà.
+            val fastStepThreads = 2
+            val heavyBatchThreads = if (cores >= 8) 3 else 2
 
             OrtSession.SessionOptions().use { fastOpts ->
                 fastOpts.setIntraOpNumThreads(fastStepThreads)
@@ -624,11 +626,6 @@ class VieNeuEngine(private val context: Context) {
                 try {
                     heavyOpts.addConfigEntry("session.intra_op.allow_spinning", "0")
                 } catch (_: Exception) {}
-                try {
-                    val addXnnpackMethod = heavyOpts.javaClass.getMethod("addXnnpack", Map::class.java)
-                    addXnnpackMethod.invoke(heavyOpts, mapOf("intra_op_num_threads" to heavyBatchThreads.toString()))
-                } catch (_: Throwable) {
-                }
 
                 prefillSession = env.createSession(File(dir, PREFILL_FILE).absolutePath, heavyOpts)
                 codecStepSession = env.createSession(File(dir, MOSS_DECODE_STEP_FILE).absolutePath, heavyOpts)
@@ -638,7 +635,7 @@ class VieNeuEngine(private val context: Context) {
             _downloadProgress.value = 1f
             Log.i(
                 TAG,
-                "Đã khởi tạo VieNeu-TTS v3 Turbo Fast (C++ SIMD INT8 Pre-Packed Heads • fastThreads=$fastStepThreads, batchThreads=$heavyBatchThreads)!"
+                "Đã khởi tạo VieNeu-TTS v3 Turbo Eco (C++ SIMD INT8 Pre-Packed Heads • fastThreads=$fastStepThreads, batchThreads=$heavyBatchThreads)!"
             )
         } catch (e: Exception) {
             Log.e(TAG, "Lỗi khởi tạo phiên ONNX VieNeu v3 Turbo: ${e.message}", e)
@@ -1219,6 +1216,7 @@ class VieNeuEngine(private val context: Context) {
         sentencePauseMs = sentencePauseMs,
         clausePauseMs = clausePauseMs,
         warmVoiceFilter = warmVoiceFilter,
+        isBackgroundPrefetch = false,
         onClauseReady = onClauseReady
     )
 
@@ -1238,6 +1236,7 @@ class VieNeuEngine(private val context: Context) {
         sentencePauseMs = sentencePauseMs,
         clausePauseMs = clausePauseMs,
         warmVoiceFilter = warmVoiceFilter,
+        isBackgroundPrefetch = true,
         onClauseReady = {}
     )
 
@@ -1249,10 +1248,25 @@ class VieNeuEngine(private val context: Context) {
         sentencePauseMs: Int,
         clausePauseMs: Int,
         warmVoiceFilter: Boolean,
+        isBackgroundPrefetch: Boolean,
         onClauseReady: (ShortArray) -> Unit
     ): ShortArray = withContext(Dispatchers.Default) {
         if (text.isBlank()) return@withContext ShortArray(0)
 
+        // Khi chạy nạp đệm ngầm (Prefetch), hạ nhẹ độ ưu tiên luồng để bộ lập lịch EAS của Android
+        // giữ xung nhịp CPU ở mức tiết kiệm điện & mát máy thay vì ép xung Turbo đỉnh.
+        val prevPriority = if (isBackgroundPrefetch) {
+            try {
+                val p = android.os.Process.getThreadPriority(android.os.Process.myTid())
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+                p
+            } catch (_: Throwable) {
+                Int.MIN_VALUE
+            }
+        } else {
+            Int.MIN_VALUE
+        }
+        try {
         if (_modelStatus.value != VieNeuModelStatus.READY ||
             prefillSession == null || decodeStepSession == null ||
             acousticSession == null || codecStepSession == null ||
@@ -1325,6 +1339,14 @@ class VieNeuEngine(private val context: Context) {
             offset += chunk.size
         }
         combined
+        } finally {
+            if (prevPriority != Int.MIN_VALUE) {
+                try {
+                    android.os.Process.setThreadPriority(prevPriority)
+                } catch (_: Throwable) {
+                }
+            }
+        }
     }
 
     private fun runTurboClauseInference(

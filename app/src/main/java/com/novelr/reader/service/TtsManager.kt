@@ -429,6 +429,7 @@ class TtsManager(
         ) {
             if (vieneuAudioPlayer.resume()) {
                 _playbackStatus.value = PlaybackStatus.PLAYING
+                vieneuPreBufferQueue.triggerPrefetch(_currentIndex.value + 1, list, _settings.value)
                 return
             }
         }
@@ -442,6 +443,9 @@ class TtsManager(
         _playbackStatus.value = PlaybackStatus.PAUSED
         vieneuAudioPlayer.pause()
         textToSpeech?.stop()
+        if (_settings.value.engineType == TtsEngineType.VIENEU_ON_DEVICE) {
+            vieneuPreBufferQueue.stopBackgroundPrefetch()
+        }
     }
 
     fun stop() {

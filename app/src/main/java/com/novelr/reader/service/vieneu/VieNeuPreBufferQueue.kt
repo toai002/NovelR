@@ -13,6 +13,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -52,6 +53,10 @@ class VieNeuPreBufferQueue(
         private const val EDGE_PARALLEL_PREFETCH_CONCURRENCY = 2
         private const val MIN_EDGE_LOOKAHEAD = 10
         private const val MAX_LOOKAHEAD = 12
+        // Chế độ Eco Mát Máy cho VieNeu v3 Turbo: chỉ gối đầu đúng 2 câu (~10s âm thanh -> chuyển câu 0ms)
+        // và chèn nhịp nghỉ tản nhiệt 550ms giữa các câu gen ngầm để tránh sốc nhiệt CPU
+        private const val VIENEU_ECO_LOOKAHEAD = 2
+        private const val VIENEU_THERMAL_COOLDOWN_MS = 550L
     }
 
     private fun isNetworkStreamingEngine(type: TtsEngineType): Boolean {
@@ -78,10 +83,16 @@ class VieNeuPreBufferQueue(
      * - Với Piper / VieNeu Offline: đệm theo cài đặt người dùng (1..12 câu).
      */
     private fun resolveEffectiveLookahead(settings: TtsSettings): Int {
-        return if (isNetworkStreamingEngine(settings.engineType)) {
-            maxOf(settings.lookaheadBufferSize, MIN_EDGE_LOOKAHEAD).coerceIn(MIN_EDGE_LOOKAHEAD, MAX_LOOKAHEAD)
-        } else {
-            settings.lookaheadBufferSize.coerceIn(1, MAX_LOOKAHEAD)
+        return when {
+            isNetworkStreamingEngine(settings.engineType) -> {
+                maxOf(settings.lookaheadBufferSize, MIN_EDGE_LOOKAHEAD).coerceIn(MIN_EDGE_LOOKAHEAD, MAX_LOOKAHEAD)
+            }
+            settings.engineType == TtsEngineType.VIENEU_ON_DEVICE -> {
+                minOf(settings.lookaheadBufferSize, VIENEU_ECO_LOOKAHEAD).coerceIn(1, VIENEU_ECO_LOOKAHEAD)
+            }
+            else -> {
+                settings.lookaheadBufferSize.coerceIn(1, MAX_LOOKAHEAD)
+            }
         }
     }
 
@@ -392,6 +403,17 @@ class VieNeuPreBufferQueue(
                     continue
                 }
 
+                // Nhịp nghỉ tản nhiệt (Thermal Duty-Cycle Pacing) cho VieNeu:
+                // Câu kế tiếp đầu tiên (idx == startIndex) gen ngay lập tức 0ms,
+                // từ câu gối đầu thứ 2 trở đi (khi đã có sẵn ít nhất 1 câu trong RAM) cho CPU nghỉ 550ms để hạ nhiệt!
+                if (settings.engineType == TtsEngineType.VIENEU_ON_DEVICE &&
+                    idx > startIndex &&
+                    audioCache.containsKey(startIndex)
+                ) {
+                    delay(VIENEU_THERMAL_COOLDOWN_MS)
+                    if (!isActive) break
+                }
+
                 val sentence = sentences.getOrNull(idx) ?: continue
                 val deferred = async(Dispatchers.Default) {
                     onDeviceCpuMutex.withLock {
@@ -478,6 +500,18 @@ class VieNeuPreBufferQueue(
         if (modified) {
             updateBufferedIndices()
         }
+    }
+
+    /**
+     * Dừng tiến trình gen ngầm khi người dùng bấm Tạm dừng (giữ nguyên các câu đã đệm trong RAM
+     * để khi bấm Phát lại sẽ tiếp tục ngay lập tức, đồng thời đưa CPU về 0% giúp máy nguội ngay).
+     */
+    fun stopBackgroundPrefetch() {
+        currentPrefetchJob?.cancel()
+        currentPrefetchJob = null
+        inFlightOnDeviceJobs.values.forEach { it.cancel() }
+        inFlightOnDeviceJobs.clear()
+        _isSynthesizing.value = inFlightEdgeJobs.isNotEmpty()
     }
 
     fun clearCache() {
