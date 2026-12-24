@@ -22,6 +22,7 @@ import com.novelr.reader.service.vieneu.VieNeuEngine
 import com.novelr.reader.service.vieneu.VieNeuPreBufferQueue
 import com.novelr.reader.util.ReaderParagraph
 import com.novelr.reader.util.ReaderPreferences
+import com.novelr.reader.util.TextSplitter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 class TtsManager(
@@ -93,6 +95,14 @@ class TtsManager(
 
     private val _bookTitle = MutableStateFlow("")
     val bookTitle: StateFlow<String> = _bookTitle.asStateFlow()
+
+    private val _bookParts = MutableStateFlow<List<String>>(emptyList())
+    val bookParts: StateFlow<List<String>> = _bookParts.asStateFlow()
+
+    private val _currentPartIndex = MutableStateFlow(0)
+    val currentPartIndex: StateFlow<Int> = _currentPartIndex.asStateFlow()
+
+    private var partSwitchJob: Job? = null
 
     private val _availableEngines = MutableStateFlow<List<EngineInfo>>(emptyList())
     val availableEngines: StateFlow<List<EngineInfo>> = _availableEngines.asStateFlow()
@@ -321,8 +331,68 @@ class TtsManager(
                 }
             }
         } else {
-            _playbackStatus.value = PlaybackStatus.COMPLETED
+            if (!tryAdvanceToNextPart()) {
+                _playbackStatus.value = PlaybackStatus.COMPLETED
+            }
         }
+    }
+
+    fun setBookParts(
+        parts: List<String>,
+        activePartIndex: Int = 0,
+        activeParagraphs: List<ReaderParagraph>,
+        activeSentences: List<String>,
+        startIndex: Int = 0,
+        title: String = ""
+    ) {
+        partSwitchJob?.cancel()
+        _bookParts.value = parts
+        _currentPartIndex.value = activePartIndex.coerceIn(0, (parts.size - 1).coerceAtLeast(0))
+        setBookContent(activeParagraphs, activeSentences, startIndex, title)
+    }
+
+    fun updateBookParts(parts: List<String>) {
+        _bookParts.value = parts
+        if (_currentPartIndex.value >= parts.size && parts.isNotEmpty()) {
+            _currentPartIndex.value = parts.lastIndex
+        }
+    }
+
+    fun selectPart(partIndex: Int, autoPlay: Boolean = _playbackStatus.value == PlaybackStatus.PLAYING) {
+        val parts = _bookParts.value
+        if (partIndex !in parts.indices) return
+        val targetRaw = parts[partIndex]
+        val currentTitle = _bookTitle.value
+
+        partSwitchJob?.cancel()
+        partSwitchJob = scope.launch {
+            val parsed = withContext(Dispatchers.Default) {
+                TextSplitter.parseBookContent(targetRaw)
+            }
+            if (parsed.sentences.isEmpty()) return@launch
+            _currentPartIndex.value = partIndex
+            setBookContent(
+                newParagraphs = parsed.paragraphs,
+                newSentences = parsed.sentences,
+                startIndex = 0,
+                title = currentTitle
+            )
+            ReaderPreferences.saveCurrentPosition(context, partIndex, 0)
+            if (autoPlay) {
+                play()
+            }
+        }
+    }
+
+    private fun tryAdvanceToNextPart(): Boolean {
+        val parts = _bookParts.value
+        val nextPartIdx = _currentPartIndex.value + 1
+        if (nextPartIdx in parts.indices) {
+            Log.i(TAG, "Hết Phần ${_currentPartIndex.value + 1}/${parts.size} -> Tự động chuyển sang Phần ${nextPartIdx + 1}")
+            selectPart(nextPartIdx, autoPlay = true)
+            return true
+        }
+        return false
     }
 
     fun setBookContent(
@@ -578,7 +648,9 @@ class TtsManager(
                         _currentIndex.value = nextIdx
                         speakSentence(nextIdx)
                     } else {
-                        _playbackStatus.value = PlaybackStatus.COMPLETED
+                        if (!tryAdvanceToNextPart()) {
+                            _playbackStatus.value = PlaybackStatus.COMPLETED
+                        }
                     }
                 }
             }
@@ -773,6 +845,7 @@ class TtsManager(
     }
 
     fun release() {
+        partSwitchJob?.cancel()
         vieneuSynthesisJob?.cancel()
         vieneuPreBufferQueue.clearCache()
         textToSpeech?.stop()

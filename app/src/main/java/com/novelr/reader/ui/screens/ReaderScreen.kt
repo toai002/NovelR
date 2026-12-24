@@ -188,6 +188,7 @@ fun ReaderScreen(
     onPreviousSentence: () -> Unit,
     onSeekToSentence: (Int) -> Unit,
     onTapSentence: (Int) -> Unit,
+    onPartSelected: (Int) -> Unit = {},
     onIncreaseFontSize: () -> Unit,
     onDecreaseFontSize: () -> Unit,
     onReadingThemeChange: (ReadingTheme) -> Unit,
@@ -307,6 +308,11 @@ fun ReaderScreen(
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             val rateText = String.format(Locale.US, "%.2fx", uiState.settings.speechRate)
+                            val partPrefix = if (uiState.parts.size > 1) {
+                                "Phần ${uiState.currentPartIndex + 1}/${uiState.parts.size} • "
+                            } else {
+                                ""
+                            }
                             when (uiState.settings.engineType) {
                                 TtsEngineType.GOOGLE_ONLINE -> {
                                     Icon(
@@ -316,7 +322,7 @@ fun ReaderScreen(
                                         tint = palette.accentColor
                                     )
                                     Text(
-                                        text = " Google Rõ Chữ ($activeGoogleVoiceName • $rateText) • Câu ${uiState.currentIndex + 1}/${uiState.sentences.size} ($progressPercent%)",
+                                        text = " ${partPrefix}Google Rõ Chữ ($activeGoogleVoiceName • $rateText) • Câu ${uiState.currentIndex + 1}/${uiState.sentences.size} ($progressPercent%)",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.accentColor,
                                         maxLines = 1,
@@ -331,7 +337,7 @@ fun ReaderScreen(
                                         tint = palette.accentColor
                                     )
                                     Text(
-                                        text = " Edge TTS ($activeEdgeVoiceName • $rateText) • Câu ${uiState.currentIndex + 1}/${uiState.sentences.size} ($progressPercent%)",
+                                        text = " ${partPrefix}Edge TTS ($activeEdgeVoiceName • $rateText) • Câu ${uiState.currentIndex + 1}/${uiState.sentences.size} ($progressPercent%)",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.accentColor,
                                         maxLines = 1,
@@ -346,7 +352,7 @@ fun ReaderScreen(
                                         tint = palette.accentColor
                                     )
                                     Text(
-                                        text = " Piper ($activePiperVoiceName • $rateText) • Câu ${uiState.currentIndex + 1}/${uiState.sentences.size} ($progressPercent%)",
+                                        text = " ${partPrefix}Piper ($activePiperVoiceName • $rateText) • Câu ${uiState.currentIndex + 1}/${uiState.sentences.size} ($progressPercent%)",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.accentColor,
                                         maxLines = 1,
@@ -361,7 +367,7 @@ fun ReaderScreen(
                                         tint = palette.accentColor
                                     )
                                     Text(
-                                        text = " VieNeu 48kHz ($activeVoiceName • $rateText) • Câu ${uiState.currentIndex + 1}/${uiState.sentences.size} ($progressPercent%)",
+                                        text = " ${partPrefix}VieNeu 48kHz ($activeVoiceName • $rateText) • Câu ${uiState.currentIndex + 1}/${uiState.sentences.size} ($progressPercent%)",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.accentColor,
                                         maxLines = 1,
@@ -370,7 +376,7 @@ fun ReaderScreen(
                                 }
                                 TtsEngineType.NATIVE_SYSTEM -> {
                                     Text(
-                                        text = "Hệ thống ($rateText) • Câu ${uiState.currentIndex + 1}/${uiState.sentences.size} ($progressPercent%)",
+                                        text = "${partPrefix}Hệ thống ($rateText) • Câu ${uiState.currentIndex + 1}/${uiState.sentences.size} ($progressPercent%)",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.textSecondary,
                                         maxLines = 1,
@@ -490,44 +496,93 @@ fun ReaderScreen(
             )
         }
     ) { innerPadding ->
-        LazyColumn(
-            state = listState,
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(palette.pageBg)
-                .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(innerPadding)
         ) {
-            items(
-                items = displayParagraphs,
-                key = { it.paragraphIndex }
-            ) { paragraph ->
-                val isParagraphActive = paragraph.containsSentence(uiState.currentIndex)
-
-                BookParagraphView(
-                    paragraph = paragraph,
-                    currentSentenceIndex = uiState.currentIndex,
-                    prebufferedIndices = if (uiState.settings.engineType == TtsEngineType.VIENEU_ON_DEVICE ||
-                        uiState.settings.engineType == TtsEngineType.PIPER_ON_DEVICE ||
-                        uiState.settings.engineType == TtsEngineType.EDGE_ONLINE ||
-                        uiState.settings.engineType == TtsEngineType.GOOGLE_ONLINE
-                    ) {
-                        uiState.prebufferedIndices
-                    } else {
-                        emptySet()
-                    },
-                    isParagraphActive = isParagraphActive,
-                    fontSizeSp = uiState.fontSizeSp,
-                    palette = palette,
-                    onSentenceTapped = onTapSentence
-                )
+            if (uiState.parts.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.toolbarBg.copy(alpha = 0.65f))
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    uiState.parts.indices.forEach { idx ->
+                        val isSelected = idx == uiState.currentPartIndex
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { if (!isSelected) onPartSelected(idx) },
+                            label = {
+                                Text(
+                                    text = "Phần ${idx + 1}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
+                        )
+                    }
+                }
+                HorizontalDivider(color = palette.dividerColor)
             }
 
-            item {
-                Spacer(modifier = Modifier.height(32.dp))
-                HorizontalDivider(color = palette.dividerColor)
-                Spacer(modifier = Modifier.height(12.dp))
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                items(
+                    items = displayParagraphs,
+                    key = { "${uiState.currentPartIndex}_${it.paragraphIndex}" }
+                ) { paragraph ->
+                    val isParagraphActive = paragraph.containsSentence(uiState.currentIndex)
+
+                    BookParagraphView(
+                        paragraph = paragraph,
+                        currentSentenceIndex = uiState.currentIndex,
+                        prebufferedIndices = if (uiState.settings.engineType == TtsEngineType.VIENEU_ON_DEVICE ||
+                            uiState.settings.engineType == TtsEngineType.PIPER_ON_DEVICE ||
+                            uiState.settings.engineType == TtsEngineType.EDGE_ONLINE ||
+                            uiState.settings.engineType == TtsEngineType.GOOGLE_ONLINE
+                        ) {
+                            uiState.prebufferedIndices
+                        } else {
+                            emptySet()
+                        },
+                        isParagraphActive = isParagraphActive,
+                        fontSizeSp = uiState.fontSizeSp,
+                        palette = palette,
+                        onSentenceTapped = onTapSentence
+                    )
+                }
+
+                item {
+                    Spacer(modifier = Modifier.height(24.dp))
+                    HorizontalDivider(color = palette.dividerColor)
+                    if (uiState.currentPartIndex + 1 < uiState.parts.size) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            TextButton(onClick = { onPartSelected(uiState.currentPartIndex + 1) }) {
+                                Text(
+                                    text = "Chuyển sang Phần ${uiState.currentPartIndex + 2} / ${uiState.parts.size} →",
+                                    color = palette.accentColor,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
             }
         }
     }

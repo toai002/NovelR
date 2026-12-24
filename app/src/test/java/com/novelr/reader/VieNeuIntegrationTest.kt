@@ -124,4 +124,46 @@ class VieNeuIntegrationTest {
         assertTrue(state.prebufferedIndices.contains(5))
         assertEquals(4, state.prebufferedIndices.size)
     }
+
+    @Test
+    fun `BookPartSplitter should split oversized text into continuation parts with zero content loss`() {
+        val paragraph = "Ngày xửa ngày xưa, tại một vùng đất yên bình có chàng thư sinh chăm chỉ đọc sách mỗi tối. " +
+            "Gió thu thổi nhẹ qua khung cửa sổ, mang theo hương hoa sữa thoang thoảng khắp gian phòng.\n\n"
+        // ~400 paragraphs => ~72,000 chars => exceeds 25,000 limit and must spawn 3+ parts
+        val hugeText = buildString {
+            repeat(400) { idx ->
+                append("Đoạn ").append(idx + 1).append(". ").append(paragraph)
+            }
+        }
+        val parts = com.novelr.reader.util.BookPartSplitter.splitIntoParts(hugeText)
+        assertTrue("Expected at least 3 parts, got ${parts.size}", parts.size >= 3)
+        parts.forEach { part ->
+            assertTrue("Each part must be <= MAX_CHARS_PER_PART", part.length <= com.novelr.reader.util.BookPartSplitter.MAX_CHARS_PER_PART)
+            assertTrue(part.isNotBlank())
+        }
+        val originalWords = hugeText.trim().split(Regex("\\s+"))
+        val reconstructedWords = parts.joinToString(" ").trim().split(Regex("\\s+"))
+        assertEquals("Zero words should be lost across auto-generated parts", originalWords, reconstructedWords)
+    }
+
+    @Test
+    fun `BookPartSplitter appendToParts should spawn continuation part when exceeding single record limit`() {
+        val chunkA = buildString {
+            repeat(120) { append("Câu đầu tiên số $it trong phần một của cuốn truyện dài. ") }
+        }
+        val chunkB = buildString {
+            repeat(120) { append("Nội dung dán nối tiếp số $it vượt quá giới hạn bản ghi. ") }
+        }
+        val limit = 5_000
+        val initialParts = com.novelr.reader.util.BookPartSplitter.splitIntoParts(chunkA, maxCharsPerPart = limit)
+        val afterAppend = com.novelr.reader.util.BookPartSplitter.appendToParts(initialParts, chunkB, maxCharsPerPart = limit)
+
+        assertTrue("Appending oversized text must spawn continuation parts", afterAppend.size > initialParts.size)
+        afterAppend.forEach { part ->
+            assertTrue(part.length <= limit)
+        }
+        val expectedWords = ("$chunkA $chunkB").trim().split(Regex("\\s+"))
+        val actualWords = afterAppend.joinToString(" ").trim().split(Regex("\\s+"))
+        assertEquals("Zero words should be lost after appendToParts", expectedWords, actualWords)
+    }
 }

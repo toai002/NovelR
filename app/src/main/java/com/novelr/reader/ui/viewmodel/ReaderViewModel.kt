@@ -10,6 +10,7 @@ import com.novelr.reader.model.ReadingTheme
 import com.novelr.reader.model.TtsEngineType
 import com.novelr.reader.service.TtsAudioService
 import com.novelr.reader.service.TtsManager
+import com.novelr.reader.util.BookPartSplitter
 import com.novelr.reader.util.ReaderPreferences
 import com.novelr.reader.util.TextSplitter
 import com.novelr.reader.util.TxtFileLoader
@@ -70,7 +71,9 @@ class ReaderViewModel : ViewModel() {
             manager.settings,
             manager.availableEngines
         ) { status, index, sentences, settings, engines ->
-            appContext?.let { ReaderPreferences.saveCurrentIndex(it, index) }
+            appContext?.let {
+                ReaderPreferences.saveCurrentPosition(it, manager.currentPartIndex.value, index)
+            }
             _uiState.update { current ->
                 current.copy(
                     playbackStatus = status,
@@ -131,6 +134,26 @@ class ReaderViewModel : ViewModel() {
             }
         }.launchIn(viewModelScope)
 
+        // Nhóm 5: Danh sách các Phần nối tiếp (Auto-Split Parts) & chỉ số phần đang đọc
+        observerJobs += combine(
+            manager.bookParts,
+            manager.currentPartIndex
+        ) { parts, partIdx ->
+            _uiState.update { current ->
+                val partChanged = current.currentPartIndex != partIdx || current.parts != parts
+                val syncedRaw = if (partChanged && parts.isNotEmpty()) {
+                    parts.getOrElse(partIdx) { current.rawText }
+                } else {
+                    current.rawText
+                }
+                current.copy(
+                    parts = parts,
+                    currentPartIndex = partIdx,
+                    rawText = syncedRaw
+                )
+            }
+        }.launchIn(viewModelScope)
+
         // Xử lý văn bản được chia sẻ từ ứng dụng khác (Share / Process Text) hoặc khôi phục bài đọc gần nhất
         val pending = pendingSharedAction
         if (pending != null) {
@@ -156,24 +179,34 @@ class ReaderViewModel : ViewModel() {
                 return@launch
             }
 
-            // Nếu chọn Chia sẻ nối tiếp khi app vừa khởi động lạnh: khôi phục bài đọc cũ trước rồi nối tiếp vào cuối
+            // Nếu chọn Chia sẻ nối tiếp khi app vừa khởi động lạnh: khôi phục toàn bộ các phần cũ trước rồi nối tiếp vào cuối
             if (manager.sentences.value.isEmpty()) {
-                val saved = ReaderPreferences.loadLastSession(context)
-                val baseRaw = saved?.second?.takeIf {
-                    it.isNotBlank() && it.trim() != DEFAULT_WELCOME_TEXT.trim()
-                }
-                if (baseRaw != null) {
-                    val baseTitle = saved.first.ifBlank { "NovelR Reader" }
-                    val baseIdx = saved.third
+                val saved = ReaderPreferences.loadLastSessionParts(context)
+                val isValidSaved = saved != null &&
+                        saved.parts.isNotEmpty() &&
+                        !(saved.parts.size == 1 && saved.parts[0].trim() == DEFAULT_WELCOME_TEXT.trim())
+                if (isValidSaved && saved != null) {
+                    val baseTitle = saved.title.ifBlank { "NovelR Reader" }
+                    val partIdx = saved.currentPartIndex.coerceIn(0, saved.parts.lastIndex)
+                    val activeRaw = saved.parts[partIdx]
                     val baseParsed = withContext(Dispatchers.Default) {
-                        TextSplitter.parseBookContent(baseRaw)
+                        TextSplitter.parseBookContent(activeRaw)
                     }
                     if (baseParsed.sentences.isNotEmpty()) {
-                        _uiState.update { it.copy(rawText = baseRaw, bookTitle = baseTitle) }
-                        manager.setBookContent(
-                            newParagraphs = baseParsed.paragraphs,
-                            newSentences = baseParsed.sentences,
-                            startIndex = baseIdx.coerceIn(0, baseParsed.sentences.size - 1),
+                        _uiState.update {
+                            it.copy(
+                                rawText = activeRaw,
+                                parts = saved.parts,
+                                currentPartIndex = partIdx,
+                                bookTitle = baseTitle
+                            )
+                        }
+                        manager.setBookParts(
+                            parts = saved.parts,
+                            activePartIndex = partIdx,
+                            activeParagraphs = baseParsed.paragraphs,
+                            activeSentences = baseParsed.sentences,
+                            startIndex = saved.currentSentenceIndex.coerceIn(0, baseParsed.sentences.size - 1),
                             title = baseTitle
                         )
                     }
@@ -188,19 +221,30 @@ class ReaderViewModel : ViewModel() {
 
     private fun restoreOrInitDefaultBook(context: Context, manager: TtsManager) {
         viewModelScope.launch {
-            val saved = ReaderPreferences.loadLastSession(context)
-            val title = saved?.first?.ifBlank { "NovelR Reader" } ?: "Hướng dẫn đọc nhanh (@Reader)"
-            val raw = saved?.second ?: DEFAULT_WELCOME_TEXT
-            val startIdx = saved?.third ?: 0
+            val saved = ReaderPreferences.loadLastSessionParts(context)
+            val title = saved?.title?.ifBlank { "NovelR Reader" } ?: "Hướng dẫn đọc nhanh (@Reader)"
+            val parts = saved?.parts?.takeIf { it.isNotEmpty() } ?: listOf(DEFAULT_WELCOME_TEXT)
+            val partIdx = (saved?.currentPartIndex ?: 0).coerceIn(0, parts.lastIndex)
+            val activeRaw = parts[partIdx]
+            val startIdx = saved?.currentSentenceIndex ?: 0
 
-            _uiState.update { it.copy(rawText = raw, bookTitle = title) }
+            _uiState.update {
+                it.copy(
+                    rawText = activeRaw,
+                    parts = parts,
+                    currentPartIndex = partIdx,
+                    bookTitle = title
+                )
+            }
             val parsed = withContext(Dispatchers.Default) {
-                TextSplitter.parseBookContent(raw)
+                TextSplitter.parseBookContent(activeRaw)
             }
             if (parsed.sentences.isNotEmpty() && manager.sentences.value.isEmpty()) {
-                manager.setBookContent(
-                    newParagraphs = parsed.paragraphs,
-                    newSentences = parsed.sentences,
+                manager.setBookParts(
+                    parts = parts,
+                    activePartIndex = partIdx,
+                    activeParagraphs = parsed.paragraphs,
+                    activeSentences = parsed.sentences,
                     startIndex = startIdx.coerceIn(0, parsed.sentences.size - 1),
                     title = title
                 )
@@ -218,7 +262,9 @@ class ReaderViewModel : ViewModel() {
     }
 
     /**
-     * Nạp trực tiếp văn bản mới (từ Clipboard hoặc hộp thoại nhập văn bản) vào trang đọc kiểu @Voice Aloud Reader.
+     * Nạp trực tiếp văn bản mới (từ Clipboard, Chia sẻ hoặc file .TXT).
+     * Nếu văn bản vượt ngưỡng ký tự cho phép của 1 bản ghi (25.000 ký tự), hệ thống tự động
+     * phát sinh thêm các Phần tiếp theo (Phần 1, Phần 2, Phần 3...) để không bị mất bất kỳ nội dung nào.
      */
     fun loadTextContent(
         raw: String,
@@ -227,17 +273,38 @@ class ReaderViewModel : ViewModel() {
         onReady: () -> Unit = {}
     ) {
         if (raw.isBlank()) return
-        _uiState.update { it.copy(rawText = raw, bookTitle = title, errorMessage = null) }
+        _uiState.update { it.copy(bookTitle = title, errorMessage = null) }
 
         viewModelScope.launch {
-            val parsed = withContext(Dispatchers.Default) {
-                TextSplitter.parseBookContent(raw)
+            val (parts, firstParsed) = withContext(Dispatchers.Default) {
+                val splitParts = BookPartSplitter.splitIntoParts(raw)
+                val firstPartText = splitParts.firstOrNull().orEmpty()
+                splitParts to TextSplitter.parseBookContent(firstPartText)
             }
-            if (parsed.sentences.isNotEmpty()) {
-                appContext?.let { ReaderPreferences.saveReadingSession(it, title, raw, 0) }
-                ttsManager?.setBookContent(
-                    newParagraphs = parsed.paragraphs,
-                    newSentences = parsed.sentences,
+            if (parts.isNotEmpty() && firstParsed.sentences.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        rawText = parts[0],
+                        parts = parts,
+                        currentPartIndex = 0,
+                        bookTitle = title,
+                        errorMessage = null
+                    )
+                }
+                appContext?.let {
+                    ReaderPreferences.saveReadingSessionParts(
+                        context = it,
+                        title = title,
+                        parts = parts,
+                        currentPartIndex = 0,
+                        currentSentenceIndex = 0
+                    )
+                }
+                ttsManager?.setBookParts(
+                    parts = parts,
+                    activePartIndex = 0,
+                    activeParagraphs = firstParsed.paragraphs,
+                    activeSentences = firstParsed.sentences,
                     startIndex = 0,
                     title = title
                 )
@@ -250,7 +317,9 @@ class ReaderViewModel : ViewModel() {
     }
 
     /**
-     * Dán nối tiếp văn bản mới vào cuối đoạn văn bản đang đọc mà không làm đứt quãng câu đang phát.
+     * Dán nối tiếp văn bản mới vào cuối bài đang đọc mà không làm đứt quãng câu đang phát.
+     * Nếu vượt quá số lượng chữ cho phép của bản ghi hiện tại (25.000 ký tự), tự động phát sinh
+     * thêm Phần tiếp theo để giữ trọn 100% nội dung.
      */
     fun appendTextContent(
         appendedRaw: String,
@@ -260,9 +329,12 @@ class ReaderViewModel : ViewModel() {
         val cleanAppend = appendedRaw.trim()
         if (cleanAppend.isBlank()) return
 
-        val currentRaw = _uiState.value.rawText
-        val isCurrentlyWelcomeOrEmpty = currentRaw.isBlank() ||
-                currentRaw.trim() == DEFAULT_WELCOME_TEXT.trim()
+        val stateSnapshot = _uiState.value
+        val existingParts = stateSnapshot.parts.ifEmpty {
+            BookPartSplitter.splitIntoParts(stateSnapshot.rawText)
+        }
+        val isCurrentlyWelcomeOrEmpty = existingParts.isEmpty() ||
+                (existingParts.size == 1 && existingParts[0].trim() == DEFAULT_WELCOME_TEXT.trim())
 
         if (isCurrentlyWelcomeOrEmpty) {
             loadTextContent(
@@ -276,33 +348,63 @@ class ReaderViewModel : ViewModel() {
             return
         }
 
-        val combinedRaw = currentRaw.trimEnd() + "\n\n" + cleanAppend
-        val currentTitle = _uiState.value.bookTitle.ifBlank { "Văn bản đang đọc" }
-        _uiState.update {
-            it.copy(
-                rawText = combinedRaw,
-                bookTitle = currentTitle,
-                errorMessage = null
-            )
-        }
+        val currentTitle = stateSnapshot.bookTitle.ifBlank { "Văn bản đang đọc" }
+        val activePartIdx = stateSnapshot.currentPartIndex.coerceIn(0, existingParts.lastIndex)
 
         viewModelScope.launch {
-            val parsed = withContext(Dispatchers.Default) {
-                TextSplitter.parseBookContent(combinedRaw)
+            val newParts = withContext(Dispatchers.Default) {
+                BookPartSplitter.appendToParts(existingParts, cleanAppend)
             }
-            if (parsed.sentences.isNotEmpty()) {
-                val addedSentences = ttsManager?.appendBookContent(
-                    newParagraphs = parsed.paragraphs,
-                    newSentences = parsed.sentences,
-                    title = currentTitle,
-                    autoPlayIfFinished = autoPlayIfFinished
-                ) ?: 0
-                val savedIdx = ttsManager?.currentIndex?.value ?: _uiState.value.currentIndex
-                appContext?.let {
-                    ReaderPreferences.saveReadingSession(it, currentTitle, combinedRaw, savedIdx)
+            if (newParts.isEmpty()) return@launch
+
+            val activePartNewText = newParts.getOrElse(activePartIdx) { existingParts[activePartIdx] }
+            val activePartGrew = activePartNewText != existingParts[activePartIdx]
+            val spawnedNewParts = newParts.size > existingParts.size
+
+            ttsManager?.updateBookParts(newParts)
+            _uiState.update {
+                it.copy(
+                    parts = newParts,
+                    rawText = activePartNewText,
+                    bookTitle = currentTitle,
+                    errorMessage = null
+                )
+            }
+
+            var addedSentences = 0
+            if (activePartGrew) {
+                val parsedActive = withContext(Dispatchers.Default) {
+                    TextSplitter.parseBookContent(activePartNewText)
                 }
-                onAppended(addedSentences)
+                if (parsedActive.sentences.isNotEmpty()) {
+                    addedSentences = ttsManager?.appendBookContent(
+                        newParagraphs = parsedActive.paragraphs,
+                        newSentences = parsedActive.sentences,
+                        title = currentTitle,
+                        autoPlayIfFinished = autoPlayIfFinished
+                    ) ?: 0
+                }
+            } else if (spawnedNewParts &&
+                activePartIdx == existingParts.lastIndex &&
+                ttsManager?.playbackStatus?.value == PlaybackStatus.COMPLETED &&
+                autoPlayIfFinished
+            ) {
+                // Phần cuối đã đọc xong và vừa phát sinh Phần tiếp theo -> tự động chuyển sang Phần mới đọc luôn
+                ttsManager?.selectPart(existingParts.size, autoPlay = true)
             }
+
+            val savedPartIdx = ttsManager?.currentPartIndex?.value ?: activePartIdx
+            val savedSentenceIdx = ttsManager?.currentIndex?.value ?: _uiState.value.currentIndex
+            appContext?.let {
+                ReaderPreferences.saveReadingSessionParts(
+                    context = it,
+                    title = currentTitle,
+                    parts = newParts,
+                    currentPartIndex = savedPartIdx,
+                    currentSentenceIndex = savedSentenceIdx
+                )
+            }
+            onAppended(addedSentences)
         }
     }
 
@@ -377,10 +479,67 @@ class ReaderViewModel : ViewModel() {
     }
 
     fun startReading(onReady: () -> Unit = {}) {
-        val raw = _uiState.value.rawText
+        val state = _uiState.value
+        val raw = state.rawText
         if (raw.isBlank()) return
-        val title = _uiState.value.bookTitle.ifBlank { "Văn bản đang đọc" }
-        loadTextContent(raw = raw, title = title, autoPlay = true, onReady = onReady)
+        val title = state.bookTitle.ifBlank { "Văn bản đang đọc" }
+
+        if (state.parts.size <= 1) {
+            loadTextContent(raw = raw, title = title, autoPlay = true, onReady = onReady)
+            return
+        }
+
+        // Nếu đang chỉnh sửa một phần trong sách nhiều phần, tách phần vừa sửa (nếu vượt 25.000 ký tự)
+        // và ghép lại đúng vị trí mà không làm mất các phần còn lại.
+        val editIdx = state.currentPartIndex.coerceIn(0, state.parts.lastIndex)
+        viewModelScope.launch {
+            val (updatedParts, parsedActive) = withContext(Dispatchers.Default) {
+                val splitEdited = BookPartSplitter.splitIntoParts(raw)
+                val merged = ArrayList<String>(state.parts.size + splitEdited.size)
+                merged.addAll(state.parts.subList(0, editIdx))
+                merged.addAll(splitEdited)
+                if (editIdx + 1 < state.parts.size) {
+                    merged.addAll(state.parts.subList(editIdx + 1, state.parts.size))
+                }
+                val activeText = merged.getOrElse(editIdx) { splitEdited.firstOrNull().orEmpty() }
+                merged to TextSplitter.parseBookContent(activeText)
+            }
+            if (updatedParts.isNotEmpty() && parsedActive.sentences.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        parts = updatedParts,
+                        currentPartIndex = editIdx,
+                        rawText = updatedParts[editIdx],
+                        bookTitle = title,
+                        errorMessage = null
+                    )
+                }
+                appContext?.let {
+                    ReaderPreferences.saveReadingSessionParts(
+                        context = it,
+                        title = title,
+                        parts = updatedParts,
+                        currentPartIndex = editIdx,
+                        currentSentenceIndex = 0
+                    )
+                }
+                ttsManager?.setBookParts(
+                    parts = updatedParts,
+                    activePartIndex = editIdx,
+                    activeParagraphs = parsedActive.paragraphs,
+                    activeSentences = parsedActive.sentences,
+                    startIndex = 0,
+                    title = title
+                )
+                ttsManager?.play()
+                onReady()
+            }
+        }
+    }
+
+    fun selectPart(partIndex: Int) {
+        val shouldAutoPlay = _uiState.value.playbackStatus == PlaybackStatus.PLAYING
+        ttsManager?.selectPart(partIndex, autoPlay = shouldAutoPlay)
     }
 
     fun togglePlayPause() {

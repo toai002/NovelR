@@ -12,8 +12,8 @@ android {
         applicationId = "com.novelr.reader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 43
-        versionName = "2.5.3"
+        versionCode = 44
+        versionName = "2.5.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

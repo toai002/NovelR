@@ -446,6 +446,12 @@ class TtsAudioService : Service() {
         val displayIndex = if (total > 0) (currentIndex + 1).coerceAtMost(total) else 0
         val currentSentence = timeline.sentencesRef.getOrNull(currentIndex) ?: "NovelR - Đọc Sách TTS"
         val rawTitle = ttsManager.bookTitle.value.ifBlank { "NovelR AudioBook" }
+        val totalParts = ttsManager.bookParts.value.size
+        val displayTitle = if (totalParts > 1) {
+            "$rawTitle [Phần ${ttsManager.currentPartIndex.value + 1}/$totalParts]"
+        } else {
+            rawTitle
+        }
         val engineLabel = when (ttsManager.settings.value.engineType) {
             TtsEngineType.GOOGLE_ONLINE -> "Google Rõ Chữ • Câu $displayIndex/$total"
             TtsEngineType.EDGE_ONLINE -> "Edge TTS • Câu $displayIndex/$total"
@@ -456,8 +462,8 @@ class TtsAudioService : Service() {
 
         val metadata = MediaMetadataCompat.Builder()
             .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentSentence)
-            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, "$rawTitle ($engineLabel)")
-            .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, rawTitle)
+            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, "$displayTitle ($engineLabel)")
+            .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, displayTitle)
             .putLong(MediaMetadataCompat.METADATA_KEY_TRACK_NUMBER, displayIndex.toLong())
             .putLong(MediaMetadataCompat.METADATA_KEY_NUM_TRACKS, total.toLong())
             .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, timeline.totalDurationMs)
@@ -499,7 +505,13 @@ class TtsAudioService : Service() {
         val total = ttsManager.sentences.value.size
         val displayIndex = if (total > 0) (currentIndex + 1).coerceAtMost(total) else 0
         val currentSentence = ttsManager.sentences.value.getOrNull(currentIndex) ?: "Đang đọc sách..."
-        val titlePrefix = ttsManager.bookTitle.value.ifBlank { "NovelR" }
+        val baseTitle = ttsManager.bookTitle.value.ifBlank { "NovelR" }
+        val totalParts = ttsManager.bookParts.value.size
+        val titlePrefix = if (totalParts > 1) {
+            "$baseTitle • Phần ${ttsManager.currentPartIndex.value + 1}/$totalParts"
+        } else {
+            baseTitle
+        }
 
         val contentIntent = PendingIntent.getActivity(
             this,

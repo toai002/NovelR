@@ -113,6 +113,8 @@ data class TtsSettings(
 data class ReaderUiState(
     val rawText: String = "",
     val bookTitle: String = "",
+    val parts: List<String> = emptyList(),
+    val currentPartIndex: Int = 0,
     val paragraphs: List<ReaderParagraph> = emptyList(),
     val sentences: List<String> = emptyList(),
     val currentIndex: Int = 0,

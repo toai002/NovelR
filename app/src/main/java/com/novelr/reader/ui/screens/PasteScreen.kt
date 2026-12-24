@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Clear
@@ -30,6 +32,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -47,6 +50,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.novelr.reader.util.BookPartSplitter
 import com.novelr.reader.util.TextSplitter
 import kotlin.math.roundToInt
 
@@ -64,6 +68,9 @@ fun PasteScreen(
     bookTitle: String,
     activeSentenceCount: Int,
     activeSentenceIndex: Int,
+    partsCount: Int = 1,
+    currentPartIndex: Int = 0,
+    onSelectPart: (Int) -> Unit = {},
     onResumeActiveSession: () -> Unit,
     onTextChanged: (String) -> Unit,
     onAppendText: (String) -> Unit = {},
@@ -265,6 +272,46 @@ fun PasteScreen(
                             }
                         }
                     }
+                }
+            }
+
+            if (partsCount > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    for (idx in 0 until partsCount) {
+                        val selected = idx == currentPartIndex
+                        FilterChip(
+                            selected = selected,
+                            onClick = { if (!selected) onSelectPart(idx) },
+                            label = {
+                                Text(
+                                    text = "Phần ${idx + 1}",
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (rawText.length > BookPartSplitter.MAX_CHARS_PER_PART) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer
+                    )
+                ) {
+                    Text(
+                        text = "Văn bản vượt ${BookPartSplitter.MAX_CHARS_PER_PART} ký tự/bản ghi — hệ thống sẽ tự động phát sinh thêm Phần tiếp theo khi bắt đầu đọc để không mất nội dung.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
                 }
             }
 

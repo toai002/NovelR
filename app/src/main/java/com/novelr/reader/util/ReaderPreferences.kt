@@ -34,7 +34,17 @@ object ReaderPreferences {
     private const val KEY_LAST_BOOK_TITLE = "last_book_title"
     private const val KEY_LAST_TEXT = "last_raw_text"
     private const val KEY_LAST_INDEX = "last_sentence_index"
+    private const val KEY_LAST_PART_COUNT = "last_part_count"
+    private const val KEY_LAST_PART_INDEX = "last_part_index"
     private const val LAST_SESSION_TEXT_FILE = "last_session_full_text.txt"
+    private const val BOOK_PARTS_DIR = "book_parts"
+
+    data class SavedBookSession(
+        val title: String,
+        val parts: List<String>,
+        val currentPartIndex: Int,
+        val currentSentenceIndex: Int
+    )
 
     fun loadSettings(context: Context): TtsSettings {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -142,15 +152,57 @@ object ReaderPreferences {
     }
 
     fun saveReadingSession(context: Context, title: String, rawText: String, currentIndex: Int) {
+        saveReadingSessionParts(
+            context = context,
+            title = title,
+            parts = BookPartSplitter.splitIntoParts(rawText),
+            currentPartIndex = 0,
+            currentSentenceIndex = currentIndex
+        )
+    }
+
+    fun saveReadingSessionParts(
+        context: Context,
+        title: String,
+        parts: List<String>,
+        currentPartIndex: Int,
+        currentSentenceIndex: Int
+    ) {
         try {
-            File(context.filesDir, LAST_SESSION_TEXT_FILE).writeText(rawText, Charsets.UTF_8)
+            val dir = File(context.filesDir, BOOK_PARTS_DIR)
+            if (!dir.exists()) dir.mkdirs()
+            // Ghi từng phần thành file riêng biệt (part_0.txt, part_1.txt...) để không bị giới hạn dung lượng
+            parts.forEachIndexed { idx, partText ->
+                File(dir, "part_$idx.txt").writeText(partText, Charsets.UTF_8)
+            }
+            // Dọn các file phần thừa nếu sách mới ít phần hơn sách cũ
+            dir.listFiles()?.forEach { file ->
+                val num = file.name.removePrefix("part_").removeSuffix(".txt").toIntOrNull()
+                if (num != null && num >= parts.size) {
+                    file.delete()
+                }
+            }
+            // Xóa file cũ đơn lẻ để tránh tốn bộ nhớ kép
+            val legacyFile = File(context.filesDir, LAST_SESSION_TEXT_FILE)
+            if (legacyFile.exists()) legacyFile.delete()
         } catch (_: Exception) {
         }
+        val safePartIdx = currentPartIndex.coerceIn(0, (parts.size - 1).coerceAtLeast(0))
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_LAST_BOOK_TITLE, title)
             .remove(KEY_LAST_TEXT)
-            .putInt(KEY_LAST_INDEX, currentIndex.coerceAtLeast(0))
+            .putInt(KEY_LAST_PART_COUNT, parts.size)
+            .putInt(KEY_LAST_PART_INDEX, safePartIdx)
+            .putInt(KEY_LAST_INDEX, currentSentenceIndex.coerceAtLeast(0))
+            .apply()
+    }
+
+    fun saveCurrentPosition(context: Context, currentPartIndex: Int, currentSentenceIndex: Int) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_LAST_PART_INDEX, currentPartIndex.coerceAtLeast(0))
+            .putInt(KEY_LAST_INDEX, currentSentenceIndex.coerceAtLeast(0))
             .apply()
     }
 
@@ -159,6 +211,48 @@ object ReaderPreferences {
             .edit()
             .putInt(KEY_LAST_INDEX, currentIndex.coerceAtLeast(0))
             .apply()
+    }
+
+    fun loadLastSessionParts(context: Context): SavedBookSession? {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val title = prefs.getString(KEY_LAST_BOOK_TITLE, "") ?: ""
+        val sentenceIdx = prefs.getInt(KEY_LAST_INDEX, 0).coerceAtLeast(0)
+        val partCount = prefs.getInt(KEY_LAST_PART_COUNT, 0)
+        val partIdx = prefs.getInt(KEY_LAST_PART_INDEX, 0).coerceAtLeast(0)
+
+        if (partCount > 0) {
+            val dir = File(context.filesDir, BOOK_PARTS_DIR)
+            val loadedParts = ArrayList<String>(partCount)
+            for (i in 0 until partCount) {
+                val f = File(dir, "part_$i.txt")
+                if (f.exists()) {
+                    try {
+                        val content = f.readText(Charsets.UTF_8)
+                        if (content.isNotBlank()) loadedParts.add(content)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            if (loadedParts.isNotEmpty()) {
+                return SavedBookSession(
+                    title = title,
+                    parts = loadedParts,
+                    currentPartIndex = partIdx.coerceIn(0, loadedParts.lastIndex),
+                    currentSentenceIndex = sentenceIdx
+                )
+            }
+        }
+
+        // Tương thích ngược từ phiên bản cũ lưu 1 file đơn `last_session_full_text.txt`
+        val legacy = loadLastSession(context) ?: return null
+        val migratedParts = BookPartSplitter.splitIntoParts(legacy.second)
+        if (migratedParts.isEmpty()) return null
+        return SavedBookSession(
+            title = legacy.first,
+            parts = migratedParts,
+            currentPartIndex = 0,
+            currentSentenceIndex = legacy.third
+        )
     }
 
     fun loadLastSession(context: Context): Triple<String, String, Int>? {

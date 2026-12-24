@@ -101,6 +101,9 @@ class MainActivity : ComponentActivity() {
                                 bookTitle = uiState.bookTitle,
                                 activeSentenceCount = uiState.sentences.size,
                                 activeSentenceIndex = uiState.currentIndex,
+                                partsCount = uiState.parts.size,
+                                currentPartIndex = uiState.currentPartIndex,
+                                onSelectPart = viewModel::selectPart,
                                 onResumeActiveSession = { currentScreen = CurrentScreen.READER },
                                 onTextChanged = viewModel::onTextChanged,
                                 onAppendText = { clipText ->
@@ -160,6 +163,7 @@ class MainActivity : ComponentActivity() {
                                 onPreviousSentence = viewModel::previousSentence,
                                 onSeekToSentence = viewModel::seekToSentence,
                                 onTapSentence = viewModel::tapSentenceToRead,
+                                onPartSelected = viewModel::selectPart,
                                 onIncreaseFontSize = viewModel::increaseFontSize,
                                 onDecreaseFontSize = viewModel::decreaseFontSize,
                                 onReadingThemeChange = viewModel::updateReadingTheme,
