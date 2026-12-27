@@ -10,3 +10,11 @@
 .cxx
 *.apk
 *.aab
+*.jks
+*.pem
+*.key
+*.p12
+.env
+.env.*
+keystore.properties
+google-services.json

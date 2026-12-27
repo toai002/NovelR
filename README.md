@@ -80,9 +80,20 @@ File APK xuất ra tại `app/build/outputs/apk/debug/app-debug.apk`. Dự án c
 
 ---
 
-## Ghi nhận (Credits)
+## Ghi nhận & Giấy phép (Credits & Licenses)
 
-- **VieNeu-TTS v3 Turbo:** [pnnbao-ump/VieNeu-TTS-v3-Turbo](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) (Phạm Nguyễn Ngọc Bảo)
-- **MOSS Audio Codec 48kHz:** [OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX)
-- **Lõi suy luận C++ GGUF (`ggml`):** [0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp)
-- **Piper VITS:** [rhasspy/piper](https://github.com/rhasspy/piper)
+Mã nguồn của **NovelR** được phát hành theo giấy phép [MIT License](LICENSE).
+
+Dự án sử dụng và tích hợp các mô hình/thư viện mã nguồn mở sau (tuân thủ đầy đủ giấy phép gốc):
+- **VieNeu-TTS v3 Turbo:** [pnnbao-ump/VieNeu-TTS-v3-Turbo](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) (Phạm Nguyễn Ngọc Bảo) — giấy phép **Apache-2.0**. *(Bản phát hành `vieneu-v3-turbo-q4_k.gguf` là bản nén lượng tử hóa `Q4_K` cho Talker/Acoustic kèm giữ nguyên `F16` cho MOSS Codec, được chuyển đổi từ checkpoint gốc bằng `audiocpp_gguf`.)*
+- **MOSS Audio Codec 48kHz:** [OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX) — giấy phép **Apache-2.0**.
+- **Lõi suy luận C++ GGUF (`libaudiocpp.so`):** [0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp) (Copyright ShugoAI LLC) — giấy phép **Apache-2.0**, dựa trên [ggml](https://github.com/ggml-org/ggml) (**MIT**).
+- **Piper VITS:** [rhasspy/piper](https://github.com/rhasspy/piper) — giấy phép **MIT**.
+
+---
+
+## Miễn trừ trách nhiệm (Disclaimer)
+
+- **NovelR** là dự án mã nguồn mở, miễn phí và phi thương mại, **không liên kết, không được tài trợ hay xác nhận bởi Google LLC hoặc Microsoft Corporation**.
+- Ứng dụng chỉ là công cụ chuyển văn bản thành giọng nói cho nội dung do người dùng tự cung cấp (dán, chia sẻ hoặc mở file `.txt` trên thiết bị); NovelR không cung cấp, lưu trữ hay phân phối nội dung truyện/sách có bản quyền.
+- Các tùy chọn đọc trực tuyến (Google TTS / Edge TTS) chỉ mang tính bổ trợ cho mục đích cá nhân và có thể thay đổi hoặc ngừng hoạt động tùy chính sách dịch vụ của nhà cung cấp; người dùng được khuyến khích sử dụng các bộ máy **Offline (VieNeu-TTS v3 Turbo `Q4_K` / Piper VITS)** để hoạt động độc lập hoàn toàn.
