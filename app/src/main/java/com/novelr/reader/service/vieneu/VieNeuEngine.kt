@@ -73,7 +73,19 @@ class VieNeuEngine(private val context: Context) {
         val spk: FloatArray,      // [192]
         val tRef: Int,
         val refCodes: ShortArray  // [tRef * 16]
-    )
+    ) {
+        val speakerEmbCsv: String by lazy {
+            spk.joinToString(",") { String.format(java.util.Locale.US, "%.6f", it) }
+        }
+        val refCodesCsv: String by lazy {
+            buildString(refCodes.size * 5) {
+                for (i in refCodes.indices) {
+                    if (i > 0) append(' ')
+                    append(refCodes[i].toInt())
+                }
+            }
+        }
+    }
 
     private data class CodecOffsetSpec(
         val inputName: String,
@@ -302,6 +314,16 @@ class VieNeuEngine(private val context: Context) {
             "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/main/onnx_int8"
         private const val HF_MOSS_CODEC_URL =
             "https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX/resolve/main"
+        private const val GGUF_Q4_FILE = "vieneu-v3-turbo-q4_k.gguf"
+        private const val GGUF_Q4_URL =
+            "https://github.com/toai002/NovelR/releases/download/vieneu-v3-turbo-q4_k/$GGUF_Q4_FILE"
+
+        val GGUF_Q4_SPEC = ModelFileSpec(
+            fileName = GGUF_Q4_FILE,
+            url = GGUF_Q4_URL,
+            expectedBytes = 133_169_152L,
+            minValidBytes = 100_000_000L
+        )
 
         private const val CODEC_META_ASSET_PATH = "vieneu_v3_turbo/codec_browser_onnx_meta.json"
         private const val VOICES_ASSET_PATH = "vieneu_v3_turbo/turbo_voices.bin"
@@ -402,6 +424,11 @@ class VieNeuEngine(private val context: Context) {
         private val SPECIAL_TAG_REGEX = Regex("<\\|[^|]+\\|>")
         private val IPA_VOWEL_SYLLABLE_REGEX = Regex("[aɐɑæɛeəɜɪiɔoʊuʌy]+")
     }
+
+    private val ggufBridge = VieNeuGgufBridge()
+
+    val isGgufQ4Supported: Boolean
+        get() = VieNeuGgufBridge.isNativeLibraryAvailable()
 
     private var ortEnv: OrtEnvironment? = null
     private var prefillSession: OrtSession? = null
@@ -556,9 +583,13 @@ class VieNeuEngine(private val context: Context) {
         }
     }
 
+    private fun activeModelSpecs(): List<ModelFileSpec> {
+        return if (isGgufQ4Supported) listOf(GGUF_Q4_SPEC) else MODEL_SPECS
+    }
+
     fun areAllModelsDownloaded(): Boolean {
         val dir = getModelsDir()
-        return MODEL_SPECS.all { spec ->
+        return activeModelSpecs().all { spec ->
             val f = File(dir, spec.fileName)
             f.exists() && f.length() >= spec.minValidBytes
         }
@@ -574,6 +605,29 @@ class VieNeuEngine(private val context: Context) {
 
     @Synchronized
     private fun loadSessions() {
+        val dir = getModelsDir()
+        if (isGgufQ4Supported) {
+            if (ggufBridge.isLoaded) {
+                _modelStatus.value = VieNeuModelStatus.READY
+                return
+            }
+            val ggufFile = File(dir, GGUF_Q4_FILE)
+            if (ggufFile.exists() && ggufFile.length() >= GGUF_Q4_SPEC.minValidBytes) {
+                val cores = Runtime.getRuntime().availableProcessors()
+                val ggufThreads = if (cores >= 8) 3 else 2
+                if (ggufBridge.load(ggufFile.absolutePath, threads = ggufThreads)) {
+                    _modelStatus.value = VieNeuModelStatus.READY
+                    cleanupLegacyOnnxFilesAsync(dir)
+                    Log.i(TAG, "Đã nạp thành công VieNeu-TTS v3 Turbo GGUF Q4_K C++ ggml ($ggufThreads luồng, 127MB)")
+                    return
+                } else {
+                    Log.e(TAG, "Không thể nạp file GGUF Q4_K: ${ggufFile.absolutePath}")
+                    _modelStatus.value = VieNeuModelStatus.ERROR
+                    return
+                }
+            }
+        }
+
         if (prefillSession != null && decodeStepSession != null &&
             acousticSession != null && codecStepSession != null &&
             textHeadSession != null && audioHeadSessions.all { it != null } &&
@@ -583,7 +637,6 @@ class VieNeuEngine(private val context: Context) {
             return
         }
 
-        val dir = getModelsDir()
         try {
             loadOrBuildQuantizedHeads(dir)
             unpackHeadGraphFilesIfNeeded(dir)
@@ -974,20 +1027,22 @@ class VieNeuEngine(private val context: Context) {
         _downloadProgress.value = 0f
 
         val dir = getModelsDir()
+        val specs = activeModelSpecs()
+        val totalExpectedBytes = specs.sumOf { it.expectedBytes }.coerceAtLeast(1L)
         var completedBytes = 0L
 
         try {
-            for (spec in MODEL_SPECS) {
+            for (spec in specs) {
                 val targetFile = File(dir, spec.fileName)
                 if (targetFile.exists() && targetFile.length() >= spec.minValidBytes) {
                     completedBytes += targetFile.length()
                 }
             }
-            val initialProgress = (completedBytes.toFloat() / TOTAL_EXPECTED_BYTES).coerceIn(0f, 0.99f)
+            val initialProgress = (completedBytes.toFloat() / totalExpectedBytes).coerceIn(0f, 0.99f)
             _downloadProgress.value = initialProgress
             onProgress(initialProgress)
 
-            for (spec in MODEL_SPECS) {
+            for (spec in specs) {
                 val targetFile = File(dir, spec.fileName)
                 if (targetFile.exists() && targetFile.length() >= spec.minValidBytes) {
                     continue
@@ -1004,7 +1059,7 @@ class VieNeuEngine(private val context: Context) {
                     maxExpectedBytes = spec.expectedBytes,
                     onBytesRead = { bytesDelta ->
                         completedBytes += bytesDelta
-                        val progress = (completedBytes.toFloat() / TOTAL_EXPECTED_BYTES).coerceIn(0.01f, 0.99f)
+                        val progress = (completedBytes.toFloat() / totalExpectedBytes).coerceIn(0.01f, 0.99f)
                         _downloadProgress.value = progress
                         onProgress(progress)
                     }
@@ -1267,18 +1322,25 @@ class VieNeuEngine(private val context: Context) {
             Int.MIN_VALUE
         }
         try {
-        if (_modelStatus.value != VieNeuModelStatus.READY ||
-            prefillSession == null || decodeStepSession == null ||
-            acousticSession == null || codecStepSession == null ||
-            textHeadSession == null || audioEmbQ == null || textEmb == null
-        ) {
+        val isEngineReady = if (isGgufQ4Supported) {
+            ggufBridge.isLoaded
+        } else {
+            prefillSession != null && decodeStepSession != null &&
+                acousticSession != null && codecStepSession != null &&
+                textHeadSession != null && audioEmbQ != null && textEmb != null
+        }
+        if (_modelStatus.value != VieNeuModelStatus.READY || !isEngineReady) {
             if (areAllModelsDownloaded()) {
                 loadSessions()
             }
-            if (prefillSession == null || decodeStepSession == null ||
-                acousticSession == null || codecStepSession == null ||
-                textHeadSession == null || audioEmbQ == null || textEmb == null
-            ) {
+            val readyAfterLoad = if (isGgufQ4Supported) {
+                ggufBridge.isLoaded
+            } else {
+                prefillSession != null && decodeStepSession != null &&
+                    acousticSession != null && codecStepSession != null &&
+                    textHeadSession != null && audioEmbQ != null && textEmb != null
+            }
+            if (!readyAfterLoad) {
                 return@withContext ShortArray(0)
             }
         }
@@ -1358,6 +1420,17 @@ class VieNeuEngine(private val context: Context) {
         warmVoiceFilter: Boolean,
         shouldContinue: () -> Boolean
     ): ShortArray {
+        if (isGgufQ4Supported && ggufBridge.isLoaded) {
+            return runGgufQ4ClauseInference(
+                clauseText = clauseText,
+                voiceId = voiceId,
+                speed = speed,
+                pitch = pitch,
+                trailingPauseMs = trailingPauseMs,
+                warmVoiceFilter = warmVoiceFilter
+            )
+        }
+
         val env = ortEnv ?: return ShortArray(0)
         val sPre = prefillSession ?: return ShortArray(0)
         val sDec = decodeStepSession ?: return ShortArray(0)
@@ -2063,8 +2136,69 @@ class VieNeuEngine(private val context: Context) {
         )
     }
 
+    private fun runGgufQ4ClauseInference(
+        clauseText: String,
+        voiceId: String,
+        speed: Float,
+        pitch: Float,
+        trailingPauseMs: Int,
+        warmVoiceFilter: Boolean
+    ): ShortArray {
+        if (voiceMap.isEmpty()) {
+            loadBundledAssets()
+        }
+        var phonemes = g2p.textToPhonemes(clauseText).trim()
+        if (phonemes.isEmpty()) return ShortArray(0)
+        if (phonemes.endsWith(",") || phonemes.endsWith(";") || phonemes.endsWith(":")) {
+            phonemes = phonemes.dropLast(1) + "."
+        }
+
+        val resolvedId = VieNeuConstants.resolveVoiceId(voiceId)
+        val voice = voiceMap[resolvedId]
+            ?: voiceMap[VieNeuConstants.DEFAULT_TURBO_VOICE]
+            ?: voiceMap.values.firstOrNull()
+            ?: return ShortArray(0)
+
+        val rawWav = ggufBridge.synthesizeMonoFloat(
+            phonemes = phonemes,
+            speakerEmbCsv = voice.speakerEmbCsv,
+            refCodesCsv = voice.refCodesCsv,
+            temperature = SAMPLE_TEMPERATURE,
+            topK = SAMPLE_TOP_K,
+            topP = SAMPLE_TOP_P,
+            repetitionPenalty = REPETITION_PENALTY
+        )
+        if (rawWav.isEmpty()) return ShortArray(0)
+
+        val tempoAdjusted = applySpeedAndPitch48k(rawWav, speed, pitch)
+        return postProcessWaveform48k(
+            wav = tempoAdjusted,
+            trailingPauseMs = trailingPauseMs,
+            warmVoiceFilter = warmVoiceFilter
+        )
+    }
+
+    private fun cleanupLegacyOnnxFilesAsync(dir: File) {
+        Thread {
+            try {
+                for (spec in MODEL_SPECS) {
+                    val f = File(dir, spec.fileName)
+                    if (f.exists()) f.delete()
+                }
+                File(dir, HEADS_INT8_EXT_DATA_FILE).delete()
+                File(dir, HEADS_JVM_CACHE_FILE).delete()
+                File(dir, "head_text.onnx").delete()
+                for (ch in 0 until N_VQ) {
+                    File(dir, "head_ch_$ch.onnx").delete()
+                }
+            } catch (_: Exception) {
+            }
+        }.start()
+    }
+
     @Synchronized
     fun unloadSessions() {
+        ggufBridge.close()
         try {
             prefillSession?.close()
             decodeStepSession?.close()
