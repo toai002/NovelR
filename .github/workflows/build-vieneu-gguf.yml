@@ -88,12 +88,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="vieneu-v3-turbo-q4_k"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" work/vieneu-v3-turbo-q4_k.gguf --clobber
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" work/vieneu-v3-turbo-q4_k.gguf --repo "$REPO" --clobber
           else
             gh release create "$TAG" work/vieneu-v3-turbo-q4_k.gguf \
+              --repo "$REPO" \
+              --target main \
               --title "VieNeu-TTS v3 Turbo GGUF Q4_K (F16 48kHz Codec)" \
-              --notes "Pre-quantized Q4_K Talker/Acoustic + F16 MOSS 48kHz Codec GGUF model for NovelR Android native ggml engine."
+              --notes "Pre-quantized Q4_K Talker/Acoustic + F16 MOSS 48kHz Codec GGUF model (127 MB) for NovelR Android native ggml engine."
           fi
 
       - name: Upload Q4_K GGUF & verification WAV
