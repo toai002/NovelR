@@ -1,5 +1,8 @@
 name: Build VieNeu GGUF Q4_K & Android ARM64 Native Lib
 
+permissions:
+  contents: write
+
 on:
   push:
     branches: [ "feat/vieneu-gguf-q4" ]
@@ -43,12 +46,13 @@ jobs:
           curl -fL "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/main/gguf/voices/minh_quan_pro/speaker.emb.txt" -o work/voices/minh_quan_pro/speaker.emb.txt
           ls -lh work/vieneu-v3-turbo-bf16.gguf
 
-      - name: Quantize BF16 -> Q4_K GGUF
+      - name: Quantize BF16 -> Q4_K GGUF (F16 Codec)
         run: |
           ./build-host/bin/audiocpp_gguf \
             --input work/vieneu-v3-turbo-bf16.gguf \
             --output work/vieneu-v3-turbo-q4_k.gguf \
-            --type q4_k
+            --type q4_k \
+            --keep-type "speech_tokenizer_weights*=f16"
           ls -lh work/vieneu-v3-turbo-bf16.gguf work/vieneu-v3-turbo-q4_k.gguf
 
       - name: Verify Q4_K GGUF synthesis quality & speed
@@ -56,11 +60,12 @@ jobs:
           time ./build-host/bin/audiocpp_cli \
             --family vieneu_v3_turbo \
             --model work/vieneu-v3-turbo-q4_k.gguf \
+            --backend cpu \
             --task tts \
-            --text "sin1 tɕaːw2 viət6 naːm1 , hoːm1 naj1 tʂəːj2 ɗɛp6 kwaː5 ." \
-            --option speaker_embedding_file=work/voices/minh_quan_pro/speaker.emb.txt \
-            --option reference_codes_file=work/voices/minh_quan_pro/ref_codes.txt \
-            --output work/test_q4_k.wav
+            --text "sˈin tʃˈaː2w tˈeɜ zˈəːɜj. ɗˈəɪ lˌaː2 bˈaː4n tˈy4 ŋˈiɛ6m." \
+            --request-option speaker_embedding_file=work/voices/minh_quan_pro/speaker.emb.txt \
+            --request-option reference_codes_file=work/voices/minh_quan_pro/ref_codes.txt \
+            --out work/test_q4_k.wav
           python3 -c "
           import wave, struct, math
           with wave.open('work/test_q4_k.wav', 'rb') as w:
@@ -74,9 +79,22 @@ jobs:
           dur = n / float(sr)
           print(f'WAV verified: sr={sr}Hz, ch={ch}, duration={dur:.2f}s, rms={rms:.4f}, peak={peak:.4f}')
           assert sr == 48000, f'Unexpected sr {sr}'
-          assert dur >= 0.8, f'Audio too short: {dur}s'
+          assert dur >= 1.0, f'Audio too short: {dur}s'
           assert rms >= 0.01, f'Audio too quiet / silent: rms={rms}'
           "
+
+      - name: Publish verified Q4_K GGUF to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="vieneu-v3-turbo-q4_k"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" work/vieneu-v3-turbo-q4_k.gguf --clobber
+          else
+            gh release create "$TAG" work/vieneu-v3-turbo-q4_k.gguf \
+              --title "VieNeu-TTS v3 Turbo GGUF Q4_K (F16 48kHz Codec)" \
+              --notes "Pre-quantized Q4_K Talker/Acoustic + F16 MOSS 48kHz Codec GGUF model for NovelR Android native ggml engine."
+          fi
 
       - name: Upload Q4_K GGUF & verification WAV
         uses: actions/upload-artifact@v4
