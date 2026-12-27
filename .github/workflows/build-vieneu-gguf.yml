@@ -1,0 +1,143 @@
+name: Build VieNeu GGUF Q4_K & Android ARM64 Native Lib
+
+on:
+  push:
+    branches: [ "feat/vieneu-gguf-q4" ]
+    paths:
+      - '.github/workflows/build-vieneu-gguf.yml'
+  workflow_dispatch:
+
+jobs:
+  quantize-and-verify-q4:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build curl
+
+      - name: Clone audio.cpp (shallow + submodules)
+        run: |
+          git clone --depth 1 https://github.com/0xShug0/audio.cpp.git audio.cpp
+          cd audio.cpp
+          git submodule update --init --depth 1 external/ggml external/cJSON external/llama_tokenizer external/utf8proc external/lz4 external/libyaml external/sentencepiece || git submodule update --init --depth 1
+
+      - name: Configure & Build audiocpp_gguf + audiocpp_cli (vieneu_v3_turbo only)
+        run: |
+          cmake -S audio.cpp -B build-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAUDIOCPP_MODEL_SET=custom \
+            -DAUDIOCPP_MODELS="vieneu_v3_turbo" \
+            -DAUDIOCPP_DEPLOYMENT_BUILD=ON \
+            -DENGINE_BUILD_TESTS=OFF \
+            -DENGINE_BUILD_EXAMPLES=OFF \
+            -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF \
+            -DENGINE_ENABLE_NATIVE_CPU=OFF
+          cmake --build build-host --target audiocpp_gguf audiocpp_cli -j $(nproc)
+
+      - name: Download BF16 GGUF & reference voice from Hugging Face
+        run: |
+          mkdir -p work/voices/minh_quan_pro
+          curl -fL "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/main/gguf/vieneu-v3-turbo-bf16.gguf" -o work/vieneu-v3-turbo-bf16.gguf
+          curl -fL "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/main/gguf/voices/minh_quan_pro/ref_codes.txt" -o work/voices/minh_quan_pro/ref_codes.txt
+          curl -fL "https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo/resolve/main/gguf/voices/minh_quan_pro/speaker.emb.txt" -o work/voices/minh_quan_pro/speaker.emb.txt
+          ls -lh work/vieneu-v3-turbo-bf16.gguf
+
+      - name: Quantize BF16 -> Q4_K GGUF
+        run: |
+          ./build-host/bin/audiocpp_gguf \
+            --input work/vieneu-v3-turbo-bf16.gguf \
+            --output work/vieneu-v3-turbo-q4_k.gguf \
+            --type q4_k
+          ls -lh work/vieneu-v3-turbo-bf16.gguf work/vieneu-v3-turbo-q4_k.gguf
+
+      - name: Verify Q4_K GGUF synthesis quality & speed
+        run: |
+          time ./build-host/bin/audiocpp_cli \
+            --family vieneu_v3_turbo \
+            --model work/vieneu-v3-turbo-q4_k.gguf \
+            --task tts \
+            --text "sin1 tɕaːw2 viət6 naːm1 , hoːm1 naj1 tʂəːj2 ɗɛp6 kwaː5 ." \
+            --option speaker_embedding_file=work/voices/minh_quan_pro/speaker.emb.txt \
+            --option reference_codes_file=work/voices/minh_quan_pro/ref_codes.txt \
+            --output work/test_q4_k.wav
+          python3 -c "
+          import wave, struct, math
+          with wave.open('work/test_q4_k.wav', 'rb') as w:
+              sr = w.getframerate()
+              n = w.getnframes()
+              ch = w.getnchannels()
+              raw = w.readframes(n)
+          samples = struct.unpack(f'<{n*ch}h', raw)
+          rms = math.sqrt(sum(s*s for s in samples) / max(1, len(samples))) / 32768.0
+          peak = max(abs(s) for s in samples) / 32768.0
+          dur = n / float(sr)
+          print(f'WAV verified: sr={sr}Hz, ch={ch}, duration={dur:.2f}s, rms={rms:.4f}, peak={peak:.4f}')
+          assert sr == 48000, f'Unexpected sr {sr}'
+          assert dur >= 0.8, f'Audio too short: {dur}s'
+          assert rms >= 0.01, f'Audio too quiet / silent: rms={rms}'
+          "
+
+      - name: Upload Q4_K GGUF & verification WAV
+        uses: actions/upload-artifact@v4
+        with:
+          name: vieneu-v3-turbo-q4_k-model
+          path: |
+            work/vieneu-v3-turbo-q4_k.gguf
+            work/test_q4_k.wav
+          if-no-files-found: error
+
+  build-android-arm64-so:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build
+
+      - name: Locate Android NDK
+        run: |
+          echo "ANDROID_NDK_LATEST_HOME=$ANDROID_NDK_LATEST_HOME"
+          ls -la "$ANDROID_NDK_LATEST_HOME"
+
+      - name: Clone audio.cpp (shallow + submodules)
+        run: |
+          git clone --depth 1 https://github.com/0xShug0/audio.cpp.git audio.cpp
+          cd audio.cpp
+          git submodule update --init --depth 1 external/ggml external/cJSON external/llama_tokenizer external/utf8proc external/lz4 external/libyaml external/sentencepiece || git submodule update --init --depth 1
+
+      - name: Cross-compile libaudiocpp.so for Android arm64-v8a
+        run: |
+          cmake -S audio.cpp -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAUDIOCPP_MODEL_SET=custom \
+            -DAUDIOCPP_MODELS="vieneu_v3_turbo" \
+            -DAUDIOCPP_DEPLOYMENT_BUILD=ON \
+            -DAUDIOCPP_BUILD_C_API=ON \
+            -DENGINE_ENABLE_OPENMP=OFF \
+            -DENGINE_ENABLE_NATIVE_CPU=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_LLAMAFILE=OFF \
+            -DENGINE_BUILD_TESTS=OFF \
+            -DENGINE_BUILD_EXAMPLES=OFF \
+            -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF
+          cmake --build build-android --target audiocpp -j $(nproc)
+          mkdir -p out/arm64-v8a
+          cp -L build-android/bin/libaudiocpp.so out/arm64-v8a/libaudiocpp.so 2>/dev/null || cp -L build-android/libaudiocpp.so out/arm64-v8a/libaudiocpp.so
+          "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded out/arm64-v8a/libaudiocpp.so
+          cp audio.cpp/include/audiocpp.h out/audiocpp.h
+          file out/arm64-v8a/libaudiocpp.so
+          ls -lh out/arm64-v8a/libaudiocpp.so
+
+      - name: Upload Android arm64-v8a libaudiocpp.so
+        uses: actions/upload-artifact@v4
+        with:
+          name: audiocpp-android-arm64
+          path: |
+            out/arm64-v8a/libaudiocpp.so
+            out/audiocpp.h
+          if-no-files-found: error
