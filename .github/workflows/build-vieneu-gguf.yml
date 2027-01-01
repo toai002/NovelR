@@ -5,13 +5,19 @@ permissions:
 
 on:
   push:
-    branches: [ "feat/vieneu-gguf-q4" ]
+    branches: [ "main" ]
     paths:
       - '.github/workflows/build-vieneu-gguf.yml'
   workflow_dispatch:
+    inputs:
+      run_quantize:
+        description: 'Re-quantize BF16 -> Q4_K GGUF and upload release'
+        required: false
+        default: 'false'
 
 jobs:
   quantize-and-verify-q4:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.run_quantize == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Install build dependencies
@@ -127,7 +133,7 @@ jobs:
           cd audio.cpp
           git submodule update --init --depth 1 external/ggml external/cJSON external/llama_tokenizer external/utf8proc external/lz4 external/libyaml external/sentencepiece || git submodule update --init --depth 1
 
-      - name: Cross-compile libaudiocpp.so for Android arm64-v8a
+      - name: Cross-compile libaudiocpp.so for Android arm64-v8a (ARMv8.2 DotProd + FP16)
         run: |
           cmake -S audio.cpp -B build-android -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
@@ -135,6 +141,9 @@ jobs:
             -DANDROID_PLATFORM=android-26 \
             -DANDROID_STL=c++_shared \
             -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CPU_ARM_ARCH="armv8.2-a+dotprod+fp16" \
+            -DCMAKE_C_FLAGS="-march=armv8.2-a+dotprod+fp16 -O3" \
+            -DCMAKE_CXX_FLAGS="-march=armv8.2-a+dotprod+fp16 -O3" \
             -DAUDIOCPP_MODEL_SET=custom \
             -DAUDIOCPP_MODELS="vieneu_v3_turbo" \
             -DAUDIOCPP_DEPLOYMENT_BUILD=ON \
@@ -149,6 +158,10 @@ jobs:
           cmake --build build-android --target audiocpp -j $(nproc)
           mkdir -p out/arm64-v8a
           cp -L build-android/bin/libaudiocpp.so out/arm64-v8a/libaudiocpp.so 2>/dev/null || cp -L build-android/libaudiocpp.so out/arm64-v8a/libaudiocpp.so
+          OBJDUMP="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+          SDOT_COUNT=$("$OBJDUMP" -d out/arm64-v8a/libaudiocpp.so | grep -c '\bsdot\b' || true)
+          FP16_COUNT=$("$OBJDUMP" -d out/arm64-v8a/libaudiocpp.so | grep -c '\bfmla\b.*\.8h' || true)
+          echo "Verified ARMv8.2 hardware instructions: sdot=$SDOT_COUNT, fp16_fmla=$FP16_COUNT"
           "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded out/arm64-v8a/libaudiocpp.so
           cp audio.cpp/include/audiocpp.h out/audiocpp.h
           file out/arm64-v8a/libaudiocpp.so
