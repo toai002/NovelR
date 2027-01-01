@@ -1372,19 +1372,36 @@ class VieNeuEngine(private val context: Context) {
             val normalizedClause = ensureClauseEndPunctuation(rawClause)
 
             try {
-                val clausePcm = runTurboClauseInference(
-                    clauseText = normalizedClause,
-                    voiceId = voiceId,
-                    speed = speedFactor,
-                    pitch = pitchFactor,
-                    trailingPauseMs = basePauseMs,
-                    warmVoiceFilter = warmVoiceFilter,
-                    shouldContinue = { coroutineContext.isActive }
-                )
-                if (clausePcm.isNotEmpty()) {
-                    onClauseReady(clausePcm)
-                    generatedChunks.add(clausePcm)
-                    totalSamples += clausePcm.size
+                if (isGgufQ4Supported && ggufBridge.isLoaded && !isBackgroundPrefetch) {
+                    val streamedClausePcm = runGgufQ4ClauseStreaming(
+                        clauseText = normalizedClause,
+                        voiceId = voiceId,
+                        speed = speedFactor,
+                        pitch = pitchFactor,
+                        trailingPauseMs = basePauseMs,
+                        warmVoiceFilter = warmVoiceFilter,
+                        shouldContinue = { coroutineContext.isActive },
+                        onChunkReady = onClauseReady
+                    )
+                    if (streamedClausePcm.isNotEmpty()) {
+                        generatedChunks.add(streamedClausePcm)
+                        totalSamples += streamedClausePcm.size
+                    }
+                } else {
+                    val clausePcm = runTurboClauseInference(
+                        clauseText = normalizedClause,
+                        voiceId = voiceId,
+                        speed = speedFactor,
+                        pitch = pitchFactor,
+                        trailingPauseMs = basePauseMs,
+                        warmVoiceFilter = warmVoiceFilter,
+                        shouldContinue = { coroutineContext.isActive }
+                    )
+                    if (clausePcm.isNotEmpty()) {
+                        onClauseReady(clausePcm)
+                        generatedChunks.add(clausePcm)
+                        totalSamples += clausePcm.size
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Lỗi suy luận VieNeu v3 Turbo mệnh đề (độ dài ${rawClause.length}): ${e.message}", e)
@@ -2176,6 +2193,107 @@ class VieNeuEngine(private val context: Context) {
             trailingPauseMs = trailingPauseMs,
             warmVoiceFilter = warmVoiceFilter
         )
+    }
+
+    /**
+     * Chế độ **True Streaming** cho VieNeu GGUF Q4_K:
+     * Đẩy từng gói âm thanh ~320ms (48kHz) ra [onChunkReady] ngay khi C++ `ggml` vừa giải mã xong
+     * để người dùng nghe được tiếng đầu tiên chỉ sau ~0.3–0.4 giây thay vì chờ hết cả mệnh đề.
+     */
+    private fun runGgufQ4ClauseStreaming(
+        clauseText: String,
+        voiceId: String,
+        speed: Float,
+        pitch: Float,
+        trailingPauseMs: Int,
+        warmVoiceFilter: Boolean,
+        shouldContinue: () -> Boolean,
+        onChunkReady: (ShortArray) -> Unit
+    ): ShortArray {
+        if (voiceMap.isEmpty()) {
+            loadBundledAssets()
+        }
+        var phonemes = g2p.textToPhonemes(clauseText).trim()
+        if (phonemes.isEmpty()) return ShortArray(0)
+        if (phonemes.endsWith(",") || phonemes.endsWith(";") || phonemes.endsWith(":")) {
+            phonemes = phonemes.dropLast(1) + "."
+        }
+
+        val resolvedId = VieNeuConstants.resolveVoiceId(voiceId)
+        val voice = voiceMap[resolvedId]
+            ?: voiceMap[VieNeuConstants.DEFAULT_TURBO_VOICE]
+            ?: voiceMap.values.firstOrNull()
+            ?: return ShortArray(0)
+
+        val sr = VieNeuConstants.TURBO_SAMPLE_RATE
+        val isDefaultSpeedPitch = abs(speed - 1.0f) < 0.02f && abs(pitch - 1.0f) < 0.02f
+        val minChunkSamples = if (isDefaultSpeedPitch) 15_360 else 28_800 // ~320ms or ~600ms
+
+        val emittedPcmChunks = ArrayList<ShortArray>()
+        var totalSamples = 0
+        var chunkIdx = 0
+
+        ggufBridge.synthesizeStreaming(
+            phonemes = phonemes,
+            speakerEmbCsv = voice.speakerEmbCsv,
+            refCodesCsv = voice.refCodesCsv,
+            temperature = SAMPLE_TEMPERATURE,
+            topK = SAMPLE_TOP_K,
+            topP = SAMPLE_TOP_P,
+            repetitionPenalty = REPETITION_PENALTY,
+            minChunkSamples = minChunkSamples,
+            onChunk = { rawChunk ->
+                if (!shouldContinue()) return@synthesizeStreaming false
+                if (rawChunk.isEmpty()) return@synthesizeStreaming true
+
+                val adjusted = if (isDefaultSpeedPitch) {
+                    rawChunk
+                } else {
+                    applySpeedAndPitch48k(rawChunk, speed, pitch)
+                }
+                if (adjusted.isEmpty()) return@synthesizeStreaming true
+
+                val fadeIn = if (chunkIdx == 0) (0.012f * sr).toInt().coerceAtMost(adjusted.size / 2) else 0
+                val leadIn = if (chunkIdx == 0) (0.010f * sr).toInt() else 0
+                val pcmChunk = WarmAudioDspProcessor.processPcm(
+                    wav = adjusted,
+                    startIdx = 0,
+                    voiceLength = adjusted.size,
+                    fadeInSamples = fadeIn,
+                    fadeOutSamples = 0,
+                    leadInSamples = leadIn,
+                    totalLength = leadIn + adjusted.size,
+                    warmEnabled = warmVoiceFilter,
+                    sampleRate = sr
+                )
+                if (pcmChunk.isNotEmpty()) {
+                    onChunkReady(pcmChunk)
+                    emittedPcmChunks.add(pcmChunk)
+                    totalSamples += pcmChunk.size
+                    chunkIdx++
+                }
+                shouldContinue()
+            }
+        )
+
+        if (emittedPcmChunks.isEmpty()) return ShortArray(0)
+
+        val pauseSamples = ((trailingPauseMs / 1000f) * sr).toInt().coerceAtLeast(0)
+        if (pauseSamples > 0 && shouldContinue()) {
+            val silence = ShortArray(pauseSamples)
+            onChunkReady(silence)
+            emittedPcmChunks.add(silence)
+            totalSamples += pauseSamples
+        }
+
+        if (emittedPcmChunks.size == 1) return emittedPcmChunks[0]
+        val merged = ShortArray(totalSamples)
+        var offset = 0
+        for (c in emittedPcmChunks) {
+            System.arraycopy(c, 0, merged, offset, c.size)
+            offset += c.size
+        }
+        return merged
     }
 
     private fun cleanupLegacyOnnxFilesAsync(dir: File) {

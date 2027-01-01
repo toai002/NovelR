@@ -45,6 +45,131 @@ std::string jstringToStdString(JNIEnv * env, jstring jstr) {
     return out;
 }
 
+void appendStereoToMono(const float * samples, size_t frames, int channels, std::vector<float> & dst) {
+    if (!samples || frames == 0 || channels <= 0) return;
+    const size_t oldSize = dst.size();
+    dst.resize(oldSize + frames);
+    float * out = dst.data() + oldSize;
+    if (channels >= 2) {
+        for (size_t i = 0; i < frames; ++i) {
+            const size_t base = i * static_cast<size_t>(channels);
+            out[i] = 0.5f * (samples[base] + samples[base + 1]);
+        }
+    } else {
+        std::memcpy(out, samples, frames * sizeof(float));
+    }
+}
+
+audiocpp_request * buildTtsRequest(
+    const std::string & phonemes,
+    const std::string & spkCsv,
+    const std::string & refCodesCsv,
+    float temperature,
+    int topK,
+    float topP,
+    float repetitionPenalty
+) {
+    audiocpp_request * req = audiocpp_request_create();
+    if (!req) return nullptr;
+
+    audiocpp_request_set_text(req, phonemes.c_str(), nullptr);
+    if (!spkCsv.empty()) {
+        audiocpp_request_set_option(req, "speaker_embedding", spkCsv.c_str());
+    }
+    if (!refCodesCsv.empty()) {
+        audiocpp_request_set_option(req, "reference_codes", refCodesCsv.c_str());
+    }
+
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.3f", static_cast<double>(temperature));
+    audiocpp_request_set_option(req, "temperature", buf);
+
+    std::snprintf(buf, sizeof(buf), "%d", topK);
+    audiocpp_request_set_option(req, "top_k", buf);
+
+    std::snprintf(buf, sizeof(buf), "%.3f", static_cast<double>(topP));
+    audiocpp_request_set_option(req, "top_p", buf);
+
+    std::snprintf(buf, sizeof(buf), "%.3f", static_cast<double>(repetitionPenalty));
+    audiocpp_request_set_option(req, "repetition_penalty", buf);
+
+    audiocpp_request_set_option(req, "repetition_window", "64");
+    audiocpp_request_set_option(req, "auto_frame_cap", "true");
+    audiocpp_request_set_option(req, "babble_retries", "1");
+    return req;
+}
+
+struct StreamCallbackState {
+    JNIEnv * env = nullptr;
+    jobject callbackObj = nullptr;
+    jmethodID onChunkMid = nullptr;
+    size_t minChunkSamples = 15360; // ~320ms at 48kHz
+    std::vector<float> pendingMono;
+    size_t totalEmitted = 0;
+    bool cancelled = false;
+};
+
+void flushPendingChunk(StreamCallbackState & st) {
+    if (st.cancelled || st.pendingMono.empty() || !st.env || !st.callbackObj || !st.onChunkMid) {
+        st.pendingMono.clear();
+        return;
+    }
+    jfloatArray jArr = st.env->NewFloatArray(static_cast<jsize>(st.pendingMono.size()));
+    if (!jArr) {
+        st.cancelled = true;
+        st.pendingMono.clear();
+        return;
+    }
+    st.env->SetFloatArrayRegion(jArr, 0, static_cast<jsize>(st.pendingMono.size()), st.pendingMono.data());
+    jboolean keepGoing = st.env->CallBooleanMethod(st.callbackObj, st.onChunkMid, jArr);
+    st.env->DeleteLocalRef(jArr);
+    if (st.env->ExceptionCheck()) {
+        st.env->ExceptionClear();
+        st.cancelled = true;
+    } else if (!keepGoing) {
+        st.cancelled = true;
+    }
+    st.totalEmitted += st.pendingMono.size();
+    st.pendingMono.clear();
+}
+
+void onNativeStreamEvent(const audiocpp_event * event, void * user_data) {
+    auto * st = static_cast<StreamCallbackState *>(user_data);
+    if (!st || !event || st->cancelled) return;
+    const audiocpp_result * res = audiocpp_event_as_result(event);
+    if (!res) return;
+
+    const float * samples = nullptr;
+    size_t frames = 0;
+    int sr = 0;
+    int channels = 0;
+    if (audiocpp_result_audio(res, &samples, &frames, &sr, &channels) == AUDIOCPP_OK && samples && frames > 0) {
+        appendStereoToMono(samples, frames, channels, st->pendingMono);
+        if (st->pendingMono.size() >= st->minChunkSamples) {
+            flushPendingChunk(*st);
+        }
+    }
+}
+
+struct CollectAllState {
+    std::vector<float> allMono;
+};
+
+void onCollectAllEvent(const audiocpp_event * event, void * user_data) {
+    auto * st = static_cast<CollectAllState *>(user_data);
+    if (!st || !event) return;
+    const audiocpp_result * res = audiocpp_event_as_result(event);
+    if (!res) return;
+
+    const float * samples = nullptr;
+    size_t frames = 0;
+    int sr = 0;
+    int channels = 0;
+    if (audiocpp_result_audio(res, &samples, &frames, &sr, &channels) == AUDIOCPP_OK && samples && frames > 0) {
+        appendStereoToMono(samples, frames, channels, st->allMono);
+    }
+}
+
 } // namespace
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -93,10 +218,12 @@ Java_com_novelr_reader_service_vieneu_VieNeuGgufBridge_nativeInit(
         audiocpp_options_set(sessionOpts, "vieneu_v3_turbo.weight_type", "native");
     }
 
+    // Create streaming session so both low-latency True Streaming (~0.3s first audio)
+    // and one-shot background prefetch share ONE single KV-cache/graph arena in RAM.
     st = audiocpp_session_create(
         ctx->model,
         "tts",
-        "offline",
+        "streaming",
         &backendCfg,
         sessionOpts,
         &ctx->session
@@ -106,12 +233,12 @@ Java_com_novelr_reader_service_vieneu_VieNeuGgufBridge_nativeInit(
     }
 
     if (st != AUDIOCPP_OK || !ctx->session) {
-        LOGE("audiocpp_session_create failed (%d): %s", static_cast<int>(st), audiocpp_last_error());
+        LOGE("audiocpp_session_create(streaming) failed (%d): %s", static_cast<int>(st), audiocpp_last_error());
         delete ctx;
         return 0;
     }
 
-    LOGI("Initialized native VieNeu GGUF Q4_K session (threads=%d, path=%s)", backendCfg.threads, modelPath.c_str());
+    LOGI("Initialized native VieNeu GGUF Q4_K streaming session (threads=%d, path=%s)", backendCfg.threads, modelPath.c_str());
     return reinterpret_cast<jlong>(ctx);
 }
 
@@ -139,70 +266,133 @@ Java_com_novelr_reader_service_vieneu_VieNeuGgufBridge_nativeSynthesize(
     std::lock_guard<std::mutex> lock(ctx->mutex);
     if (!ctx->session) return nullptr;
 
-    audiocpp_request * req = audiocpp_request_create();
+    audiocpp_request * req = buildTtsRequest(
+        phonemes, spkCsv, refCodesCsv, temperature, static_cast<int>(topK), topP, repetitionPenalty
+    );
     if (!req) return nullptr;
 
-    audiocpp_request_set_text(req, phonemes.c_str(), nullptr);
-    if (!spkCsv.empty()) {
-        audiocpp_request_set_option(req, "speaker_embedding", spkCsv.c_str());
-    }
-    if (!refCodesCsv.empty()) {
-        audiocpp_request_set_option(req, "reference_codes", refCodesCsv.c_str());
-    }
+    CollectAllState collectState;
+    collectState.allMono.reserve(48000 * 4);
+    audiocpp_stream_set_event_callback(ctx->session, onCollectAllEvent, &collectState);
 
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.3f", static_cast<double>(temperature));
-    audiocpp_request_set_option(req, "temperature", buf);
-
-    std::snprintf(buf, sizeof(buf), "%d", static_cast<int>(topK));
-    audiocpp_request_set_option(req, "top_k", buf);
-
-    std::snprintf(buf, sizeof(buf), "%.3f", static_cast<double>(topP));
-    audiocpp_request_set_option(req, "top_p", buf);
-
-    std::snprintf(buf, sizeof(buf), "%.3f", static_cast<double>(repetitionPenalty));
-    audiocpp_request_set_option(req, "repetition_penalty", buf);
-
-    audiocpp_request_set_option(req, "repetition_window", "64");
-    audiocpp_request_set_option(req, "auto_frame_cap", "true");
-    audiocpp_request_set_option(req, "babble_retries", "1");
-
-    audiocpp_result * res = nullptr;
-    audiocpp_status st = audiocpp_session_run(ctx->session, req, &res);
+    audiocpp_status st = audiocpp_stream_start(ctx->session, req);
     audiocpp_request_free(req);
 
-    if (st != AUDIOCPP_OK || !res) {
-        LOGE("audiocpp_session_run failed (%d): %s", static_cast<int>(st), audiocpp_last_error());
-        return nullptr;
-    }
-
-    const float * samples = nullptr;
-    size_t frames = 0;
-    int sampleRate = 0;
-    int channels = 0;
-    st = audiocpp_result_audio(res, &samples, &frames, &sampleRate, &channels);
-    if (st != AUDIOCPP_OK || !samples || frames == 0 || channels <= 0) {
-        LOGE("audiocpp_result_audio failed (%d): %s", static_cast<int>(st), audiocpp_last_error());
-        audiocpp_result_free(res);
-        return nullptr;
-    }
-
-    std::vector<float> mono(frames);
-    if (channels >= 2) {
-        for (size_t i = 0; i < frames; ++i) {
-            const size_t base = i * static_cast<size_t>(channels);
-            mono[i] = 0.5f * (samples[base] + samples[base + 1]);
-        }
+    audiocpp_result * finalRes = nullptr;
+    if (st == AUDIOCPP_OK) {
+        st = audiocpp_stream_finish(ctx->session, &finalRes);
     } else {
-        std::memcpy(mono.data(), samples, frames * sizeof(float));
+        LOGE("audiocpp_stream_start failed (%d): %s", static_cast<int>(st), audiocpp_last_error());
+    }
+    audiocpp_stream_set_event_callback(ctx->session, nullptr, nullptr);
+
+    if (st == AUDIOCPP_OK && collectState.allMono.empty() && finalRes) {
+        const float * samples = nullptr;
+        size_t frames = 0;
+        int sr = 0;
+        int channels = 0;
+        if (audiocpp_result_audio(finalRes, &samples, &frames, &sr, &channels) == AUDIOCPP_OK && samples && frames > 0) {
+            appendStereoToMono(samples, frames, channels, collectState.allMono);
+        }
+    }
+    if (finalRes) {
+        audiocpp_result_free(finalRes);
+    }
+    audiocpp_stream_reset(ctx->session);
+
+    if (collectState.allMono.empty()) {
+        return nullptr;
     }
 
-    audiocpp_result_free(res);
-
-    jfloatArray outArr = env->NewFloatArray(static_cast<jsize>(frames));
+    jfloatArray outArr = env->NewFloatArray(static_cast<jsize>(collectState.allMono.size()));
     if (!outArr) return nullptr;
-    env->SetFloatArrayRegion(outArr, 0, static_cast<jsize>(frames), mono.data());
+    env->SetFloatArrayRegion(
+        outArr, 0, static_cast<jsize>(collectState.allMono.size()), collectState.allMono.data()
+    );
     return outArr;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_novelr_reader_service_vieneu_VieNeuGgufBridge_nativeSynthesizeStreaming(
+    JNIEnv * env,
+    jobject /* thiz */,
+    jlong handle,
+    jstring jPhonemes,
+    jstring jSpeakerEmbCsv,
+    jstring jRefCodesCsv,
+    jfloat temperature,
+    jint topK,
+    jfloat topP,
+    jfloat repetitionPenalty,
+    jint minChunkSamples,
+    jobject callbackObj
+) {
+    if (handle == 0 || !callbackObj) return JNI_FALSE;
+    auto * ctx = reinterpret_cast<NativeVieNeuContext *>(handle);
+
+    const std::string phonemes = jstringToStdString(env, jPhonemes);
+    const std::string spkCsv = jstringToStdString(env, jSpeakerEmbCsv);
+    const std::string refCodesCsv = jstringToStdString(env, jRefCodesCsv);
+    if (phonemes.empty()) return JNI_FALSE;
+
+    jclass cbClass = env->GetObjectClass(callbackObj);
+    if (!cbClass) return JNI_FALSE;
+    jmethodID onChunkMid = env->GetMethodID(cbClass, "onChunk", "([F)Z");
+    env->DeleteLocalRef(cbClass);
+    if (!onChunkMid) {
+        LOGE("nativeSynthesizeStreaming: failed to find onChunk([F)Z method");
+        return JNI_FALSE;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (!ctx->session) return JNI_FALSE;
+
+    audiocpp_request * req = buildTtsRequest(
+        phonemes, spkCsv, refCodesCsv, temperature, static_cast<int>(topK), topP, repetitionPenalty
+    );
+    if (!req) return JNI_FALSE;
+
+    StreamCallbackState cbState;
+    cbState.env = env;
+    cbState.callbackObj = callbackObj;
+    cbState.onChunkMid = onChunkMid;
+    cbState.minChunkSamples = minChunkSamples > 3840 ? static_cast<size_t>(minChunkSamples) : 15360;
+    cbState.pendingMono.reserve(cbState.minChunkSamples + 7680);
+
+    audiocpp_stream_set_event_callback(ctx->session, onNativeStreamEvent, &cbState);
+
+    audiocpp_status st = audiocpp_stream_start(ctx->session, req);
+    audiocpp_request_free(req);
+
+    audiocpp_result * finalRes = nullptr;
+    if (st == AUDIOCPP_OK) {
+        st = audiocpp_stream_finish(ctx->session, &finalRes);
+    } else {
+        LOGE("audiocpp_stream_start(streaming) failed (%d): %s", static_cast<int>(st), audiocpp_last_error());
+    }
+    audiocpp_stream_set_event_callback(ctx->session, nullptr, nullptr);
+
+    if (st == AUDIOCPP_OK && !cbState.cancelled) {
+        if (!cbState.pendingMono.empty()) {
+            flushPendingChunk(cbState);
+        } else if (cbState.totalEmitted == 0 && finalRes) {
+            const float * samples = nullptr;
+            size_t frames = 0;
+            int sr = 0;
+            int channels = 0;
+            if (audiocpp_result_audio(finalRes, &samples, &frames, &sr, &channels) == AUDIOCPP_OK && samples && frames > 0) {
+                appendStereoToMono(samples, frames, channels, cbState.pendingMono);
+                flushPendingChunk(cbState);
+            }
+        }
+    }
+
+    if (finalRes) {
+        audiocpp_result_free(finalRes);
+    }
+    audiocpp_stream_reset(ctx->session);
+
+    return (cbState.totalEmitted > 0) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -215,8 +405,7 @@ Java_com_novelr_reader_service_vieneu_VieNeuGgufBridge_nativeRelease(
     auto * ctx = reinterpret_cast<NativeVieNeuContext *>(handle);
     {
         std::lock_guard<std::mutex> lock(ctx->mutex);
-        // Wait for any in-flight run to finish before destroying context
     }
     delete ctx;
-    LOGI("Released native VieNeu GGUF Q4_K session");
+    LOGI("Released native VieNeu GGUF Q4_K streaming session");
 }
